@@ -2,3 +2,7 @@ folderbuddy.ini
 exiftool.exe
 exiftool_files/
 __pycache__/
+exiftool/
+build/
+dist/
+.DS_Store

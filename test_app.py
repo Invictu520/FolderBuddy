@@ -1,0 +1,830 @@
+"""
+Tests for the simple app: photo sources, the iPhone helper and the window.
+
+The iPhone tests use the simulated phone from iphone.py. On a Mac, the code for
+Apple's ImageCaptureCore is tested as well, with a stand-in for the phone.
+"""
+
+import faulthandler
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import zipfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import iphone  # noqa: E402
+import main as fb  # noqa: E402
+import sources  # noqa: E402
+
+
+def make(path: Path, content: bytes, when: datetime | None = None) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content)
+    if when is not None:
+        os.utime(path, (when.timestamp(), when.timestamp()))
+    return path
+
+
+def tiff(date: str) -> bytes:
+    """The smallest EXIF block that carries DateTimeOriginal."""
+    text = date.encode("ascii") + b"\0"
+    return (b"II*\0" + struct.pack("<I", 8)
+            + struct.pack("<HHHIII", 1, 0x8769, 4, 1, 26, 0)
+            + struct.pack("<HHHIII", 1, 0x9003, 2, len(text), 44, 0) + text)
+
+
+def jpeg(date: str, extra: bytes = b"") -> bytes:
+    exif = b"Exif\0\0" + tiff(date)
+    return (b"\xff\xd8\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif
+            + b"\xff\xd9" + extra)
+
+
+def movie(when: datetime) -> bytes:
+    def atom(kind, body):
+        return struct.pack(">I4s", 8 + len(body), kind) + body
+    seconds = int((when - datetime(1904, 1, 1, tzinfo=timezone.utc)).total_seconds())
+    mvhd = struct.pack(">IIIII", 0, seconds, seconds, 600, 600) + b"\0" * 80
+    return (atom(b"ftyp", b"qt  \0\0\0\0qt  ") + atom(b"mdat", b"\0" * 500)
+            + atom(b"moov", atom(b"mvhd", mvhd)))
+
+
+class TempDirs(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.root = Path(self._td.name)
+        self.dest = self.root / "Fotos"
+
+    def importer(self) -> fb.Importer:
+        importer = fb.Importer(self.dest, month_style="german", copy=True)
+        importer.open()
+        self.addCleanup(importer.close)
+        return importer
+
+    def tree(self) -> dict[str, bytes]:
+        return {p.relative_to(self.dest).as_posix(): p.read_bytes()
+                for p in fb.walk_files(self.dest)}
+
+
+class TestDates(TempDirs):
+    def test_dates_without_exiftool(self):
+        jpg = make(self.root / "a.jpg", jpeg("2024:07:14 18:22:05"))
+        self.assertEqual(fb.simple_date(jpg), datetime(2024, 7, 14, 18, 22, 5))
+        # HEIC lists the word "Exif" in its directory before the real block.
+        heic = make(self.root / "a.heic", b"\0\0\0\x18ftypheic" + b"infeExif\0\0\0\x15"
+                    + b"\0" * 900 + b"\0\0\0\x06Exif\0\0" + tiff("2023:01:02 03:04:05"))
+        self.assertEqual(fb.simple_date(heic), datetime(2023, 1, 2, 3, 4, 5))
+        when = datetime(2026, 3, 31, 22, 30, tzinfo=timezone.utc)
+        mov = make(self.root / "a.mov", movie(when))
+        self.assertEqual(fb.simple_date(mov),
+                         when.astimezone().replace(tzinfo=None))
+        for junk in (b"", b"Exif\0\0II*\0", b"\0\0\0\0moov", b"\xff" * 50):
+            for name in ("x.jpg", "x.mov", "x.png", "x.dng"):
+                self.assertIsNone(fb.simple_date(make(self.root / name, junk)))
+
+    def test_date_in_file_name(self):
+        for name, date in {
+            "IMG-20230415-WA0001.jpg": (2023, 4, 15),
+            "20230415_123456.mp4": (2023, 4, 15),
+            "20230415123456.jpg": (2023, 4, 15),
+            "2023-04-15 12.34.56.jpg": (2023, 4, 15),
+            "Bildschirmfoto 2023-04-15 um 12.34.56.png": (2023, 4, 15),
+        }.items():
+            self.assertEqual(fb.date_from_name(name), datetime(*date), name)
+        for name in ("IMG_1234.HEIC", "DSC01592.JPG", "20230231.jpg",
+                     "2023-0415.jpg", "120230415.jpg", "20230415123.jpg",
+                     f"{datetime.now().year + 2}0101.jpg"):
+            self.assertIsNone(fb.date_from_name(name), name)
+
+    def test_app_works_when_macos_has_no_perl(self):
+        src = make(self.root / "in" / "a.jpg", jpeg("2024:07:14 18:22:05"))
+        with patch.object(fb, "exiftool_command", lambda: ["/does/not/exist"]):
+            with self.assertRaises(fb.ExiftoolMissing):
+                fb.read_dates_batch([src])
+            with patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True):
+                self.assertEqual(fb.read_dates_batch([src])[src][0],
+                                 datetime(2024, 7, 14, 18, 22, 5))
+
+
+@patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True)
+class TestSources(TempDirs):
+    def run_all(self, source, importer=None, **kwargs):
+        importer = importer or self.importer()
+        check = sources.check(source, importer)
+        return check, sources.transfer(source, check.new, importer, **kwargs)
+
+    def test_folder(self):
+        src = self.root / "iCloud-Fotos"
+        make(src / "IMG_1.JPG", jpeg("2026:12:20 10:00:00"))
+        make(src / "sub" / "IMG_2.jpg", jpeg("2026:11:02 10:00:00"))
+        make(src / "sub" / "._IMG_2.jpg", b"macOS junk")
+        make(src / "IMG_1.AAE", b"edit instructions")
+        make(src / "clip.mov", movie(datetime(2026, 11, 5, tzinfo=timezone.utc)))
+        source = sources.FolderSource.from_folder(src)
+        check, result = self.run_all(source)
+        self.assertEqual((check.photos, check.videos, check.known), (2, 1, 0))
+        self.assertEqual((result.photos, result.videos, result.failed), (2, 1, []))
+        self.assertEqual(sorted(self.tree()), [
+            "2026/11_November/IMG_2.jpg", "2026/11_November/clip.mov",
+            "2026/12_Dezember/IMG_1.JPG"])
+        self.assertTrue((src / "IMG_1.JPG").exists())  # originals stay
+        # The second time there is nothing left to do.
+        again = sources.check(source, self.importer())
+        self.assertEqual((again.new, again.known), ([], 3))
+
+    def test_padded_camera_files_are_not_mistaken_for_each_other(self):
+        """Same name, same size, different photo: both must arrive."""
+        when = datetime(2026, 5, 25, 11, 0)
+        for i, folder in enumerate(("100MSDCF", "101MSDCF")):
+            make(self.root / "in" / folder / "DSC00001.JPG",
+                 jpeg("2026:05:25 11:00:00", bytes([i]) * 500),
+                 when + timedelta(days=i))
+        check, result = self.run_all(
+            sources.FolderSource.from_folder(self.root / "in" / "100MSDCF"))
+        self.assertEqual(result.photos, 1)
+        check, result = self.run_all(
+            sources.FolderSource.from_folder(self.root / "in" / "101MSDCF"))
+        self.assertEqual((check.photos, result.photos), (1, 1))
+        self.assertEqual(len(self.tree()), 2)
+
+    def test_renamed_copy_is_recognised_by_content(self):
+        photo = jpeg("2026:12:20 10:00:00")
+        make(self.root / "in" / "IMG_1.JPG", photo)
+        make(self.root / "in" / "IMG_1 (1).JPG", photo)
+        check, result = self.run_all(
+            sources.FolderSource.from_folder(self.root / "in"))
+        self.assertEqual((check.photos, result.photos), (1, 1))
+        make(self.root / "more" / "Kopie.JPG", photo)
+        check = sources.check(
+            sources.FolderSource.from_folder(self.root / "more"), self.importer())
+        self.assertEqual((check.new, check.known), ([], 1))
+
+    def make_zip(self, date=(2026, 12, 21, 9, 30, 0)) -> Path:
+        path = self.root / "iCloud-Fotos.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            def put(name, content):
+                archive.writestr(zipfile.ZipInfo(name, date), content)
+            put("iCloud-Fotos/IMG_1.HEIC",
+                b"\0\0\0\x18ftypheicExif\0\0" + tiff("2026:12:20 10:00:00"))
+            put("iCloud-Fotos/ohne Datum.png", b"no date inside")
+            put("Album/IMG_1.HEIC",
+                b"\0\0\0\x18ftypheicExif\0\0" + tiff("2026:12:20 10:00:00"))
+            put("__MACOSX/iCloud-Fotos/._IMG_1.HEIC", b"junk")
+            put("../../evil.jpg", b"must not escape")
+            put("iCloud-Fotos/info.json", b"{}")
+        return path
+
+    def test_zip(self):
+        source = sources.ZipSource(self.make_zip())
+        check, result = self.run_all(source)
+        self.assertEqual((check.photos, result.photos), (3, 3))
+        self.assertEqual(sorted(self.tree()), [
+            "2026/12_Dezember/IMG_1.HEIC", "2026/12_Dezember/evil.jpg",
+            "2026/12_Dezember/ohne Datum.png"])
+        self.assertFalse(list(self.root.rglob("evil.jpg"))[1:])
+        again = sources.check(source, self.importer())
+        self.assertEqual((again.new, again.known), ([], 3))
+
+    def test_zip_without_dates_is_recognised_by_checksum(self):
+        source = sources.ZipSource(self.make_zip(date=(1980, 1, 1, 0, 0, 0)))
+        self.run_all(source)
+        self.assertEqual(sources.check(source, self.importer()).new, [])
+
+    def test_broken_zip(self):
+        path = make(self.root / "kaputt.zip", b"PK\x03\x04 but not really")
+        with self.assertRaises(sources.BadSource):
+            sources.ZipSource(path).items()
+
+    def test_cancel_keeps_what_has_arrived(self):
+        for i in range(5):
+            make(self.root / "in" / f"IMG_{i}.jpg", jpeg("2026:12:20 10:00:00", bytes(i)))
+        steps = []
+        _, result = self.run_all(
+            sources.FolderSource.from_folder(self.root / "in"),
+            on_progress=lambda p: steps.append(p.files),
+            cancelled=lambda: bool(steps) and steps[-1] >= 2)
+        self.assertEqual((result.ended, result.photos), ("cancelled", 2))
+        self.assertEqual(len(self.tree()), 2)
+        self.assertFalse(list(self.dest.rglob("*.partial")))
+
+    def test_disk_full_is_noticed_before_anything_is_copied(self):
+        make(self.root / "in" / "a.jpg", b"x" * 100)
+        source = sources.FolderSource.from_folder(self.root / "in")
+        importer = self.importer()
+        check = sources.check(source, importer)
+        with patch.object(sources.shutil, "disk_usage",
+                          lambda _p: shutil._ntuple_diskusage(10, 10, 0)):
+            with self.assertRaises(sources.NotEnoughSpace):
+                sources.transfer(source, check.new, importer)
+        self.assertEqual(self.tree(), {})
+
+    def test_find_downloads(self):
+        downloads = self.root / "Downloads"
+        make(downloads / "Rechnung.pdf", b"%PDF")
+        make(downloads / "Ohne Fotos" / "text.txt", b"hi")
+        make(downloads / "IMG_9.jpg", jpeg("2026:12:01 10:00:00"))
+        make(downloads / "Urlaub" / "IMG_1.jpg", jpeg("2026:08:01 10:00:00"))
+        make(downloads / "kaputt.zip", b"not a zip")
+        shutil.move(self.make_zip(), downloads / "iCloud-Fotos.zip")
+        found = sources.find_downloads(downloads, self.importer())
+        self.assertEqual({d.title: d.check.total for d in found},
+                         {"Einzelne Fotos": 1, "Urlaub": 1, "iCloud-Fotos": 3})
+
+    def test_live_photo_counts_as_one_photo(self):
+        def item(name, taken=None):
+            return sources.Item(name, 1, None, taken=taken)
+        self.assertEqual(sources.count_media(
+            [item("IMG_1.HEIC", 100.0), item("IMG_1.MOV", 101.0),
+             item("IMG_2.MOV", 200.0), item("IMG_3.JPG"), item("IMG_3.mov")]), (2, 1))
+        # Same number, but filmed on another day: a video of its own.
+        self.assertEqual(sources.count_media(
+            [item("IMG_1.HEIC", 100.0), item("IMG_1.MOV", 90_000.0)]), (1, 1))
+
+
+@patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True)
+class TestIPhone(TempDirs):
+    """The whole way from the phone to the folder, with a simulated phone."""
+
+    def setUp(self):
+        super().setUp()
+        self.camera_roll = self.root / "DCIM"
+        when = datetime(2026, 12, 20, 10, 0)
+        for i in range(1, 6):
+            make(self.camera_roll / "100APPLE" / f"IMG_{i}.HEIC",
+                 b"\0\0\0\x18ftypheicExif\0\0" + tiff("2026:12:20 10:00:00")
+                 + bytes([i]) * 100 * i, when + timedelta(minutes=i))
+        make(self.camera_roll / "100APPLE" / "IMG_1.MOV",
+             movie(when.astimezone()), when + timedelta(minutes=1, seconds=1))
+        make(self.camera_roll / "100APPLE" / "IMG_2.AAE", b"edit instructions")
+        make(self.camera_roll / "101APPLE" / "WhatsApp.jpg", b"no date inside",
+             datetime(2026, 8, 3, 12, 0))
+
+    def phone(self, plan="delay=0.02") -> iphone.IPhone:
+        env = {iphone.FAKE_FOLDER: str(self.camera_roll),
+               "FOLDERBUDDY_FAKE_IPHONE_PLAN": plan}
+        states = []
+        phone = iphone.IPhone(lambda: states.append(phone.state))
+        phone.states = states
+        with patch.dict(os.environ, env):
+            phone.start()
+            self.wait_for(lambda: phone.state == iphone.CONNECTED)
+        self.addCleanup(phone.stop)
+        return phone
+
+    def wait_for(self, condition, seconds=10):
+        end = time.monotonic() + seconds
+        while not condition():
+            self.assertLess(time.monotonic(), end, "timeout")
+            time.sleep(0.01)
+
+    def ready_phone(self, plan="delay=0.02"):
+        phone = self.phone(plan)
+        phone.open()
+        self.wait_for(lambda: phone.state == iphone.READY)
+        return phone
+
+    def test_states_until_ready(self):
+        phone = self.ready_phone("delay=0.02,icloud=1")
+        self.assertEqual(phone.states[:2], [iphone.LOCKED, iphone.CONNECTED])
+        self.assertIn(iphone.READING, phone.states)
+        self.assertTrue(phone.icloud_photos)
+        self.assertEqual(len(phone.files), 8)
+
+    def test_transfer(self):
+        source = sources.PhoneSource(self.ready_phone())
+        importer = self.importer()
+        check = sources.check(source, importer)
+        self.assertEqual((check.photos, check.videos), (6, 0))  # one Live Photo
+        steps = []
+        result = sources.transfer(source, check.new, importer,
+                                  lambda p: steps.append((p.files, p.bytes)))
+        self.assertEqual((result.ended, result.photos, result.failed), ("done", 6, []))
+        self.assertEqual(steps[-1], (7, sum(i.size for i in check.new)))
+        self.assertEqual(steps, sorted(steps))  # the bar never jumps back
+        self.assertEqual(sorted(self.tree()), [
+            "2026/08_August/WhatsApp.jpg"] + [
+            f"2026/12_Dezember/{n}" for n in (
+                "IMG_1.HEIC", "IMG_1.MOV", "IMG_2.HEIC", "IMG_3.HEIC",
+                "IMG_4.HEIC", "IMG_5.HEIC")])
+        self.assertEqual(len(list(self.camera_roll.rglob("*.*"))), 8)
+        self.assertEqual(sources.check(source, self.importer()).new, [])
+
+    def test_unplugged_in_between(self):
+        source = sources.PhoneSource(self.ready_phone("delay=0.02,unplug=3"))
+        importer = self.importer()
+        check = sources.check(source, importer)
+        result = sources.transfer(source, check.new, importer)
+        self.assertEqual(result.ended, "unplugged")
+        self.assertEqual(len(self.tree()), 3)  # those are safe
+        # Plugged in again: only the rest is left.
+        source = sources.PhoneSource(self.ready_phone())
+        check = sources.check(source, self.importer())
+        self.assertEqual(len(check.new), 4)
+
+    def test_one_bad_file_does_not_stop_the_rest(self):
+        source = sources.PhoneSource(self.ready_phone("delay=0.02,fail=IMG_3"))
+        importer = self.importer()
+        with patch.object(sources.time, "sleep", lambda s: None):
+            result = sources.transfer(source, source.items(), importer)
+        self.assertEqual((result.ended, len(result.failed)), ("done", 1))
+        self.assertIn("IMG_3.HEIC", result.failed[0])
+        self.assertEqual(len(self.tree()), 6)
+
+    def test_phone_that_stops_answering(self):
+        """Three failures in a row are enough: no waiting for a thousand more."""
+        source = sources.PhoneSource(self.ready_phone("delay=0.02,fail=IMG"))
+        importer = self.importer()
+        with patch.object(sources.time, "sleep", lambda s: None):
+            result = sources.transfer(source, source.items(), importer)
+        self.assertEqual((result.ended, len(result.failed)), ("stuck", 2))
+
+    def test_ids_after_plugging_in_again(self):
+        """The same id can mean another photo by then; name and size decide."""
+        phone = self.ready_phone()
+        old = next(f for f in phone.files if f.name == "IMG_2.HEIC")
+        renumbered = iphone.PhoneFile(old.id + 100, old.name, old.size, old.when)
+        (self.root / "a").mkdir()
+        self.assertEqual([p.name for p in phone.save(renumbered, self.root / "a")],
+                         ["IMG_2.HEIC"])
+        with self.assertRaises(iphone.SaveFailed):
+            phone.save(iphone.PhoneFile(old.id, "IMG_99.HEIC", 5, None), self.root)
+
+    def test_helper_ends_with_the_app(self):
+        phone = self.phone()
+        process = phone._process
+        process.stdin.close()  # what happens when the app is gone
+        self.assertEqual(process.wait(timeout=5), 0)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "ImageCaptureCore is part of macOS")
+class TestImageCaptureCore(TempDirs):
+    """Our half of the conversation with Apple's framework. No iPhone needed: a
+    stand-in object plays the phone, and the real framework only has to start."""
+
+    def connect(self):
+        import iphone_mac
+        self.sent = []
+        watcher = iphone_mac.connect(lambda **message: self.sent.append(message))
+        self.addCleanup(watcher.close)
+        return watcher
+
+    def types(self):
+        return [m["type"] for m in self.sent if m["type"] != "log"]
+
+    def wait_for(self, watcher, kind):
+        end = time.monotonic() + 10
+        while kind not in self.types():
+            self.assertLess(time.monotonic(), end, f"no {kind!r} in {self.sent}")
+            watcher.wait(0.05)
+        return next(m for m in self.sent if m["type"] == kind)
+
+    def test_framework_starts_without_a_phone(self):
+        watcher = self.connect()
+        start = time.monotonic()
+        while time.monotonic() - start < 1:
+            watcher.wait(0.05)
+        self.assertTrue(watcher.browser.isBrowsing())
+        self.assertEqual(self.types(), [])
+
+    def test_messages_have_the_types_apple_sends(self):
+        import iphone_mac
+        watcher = iphone_mac.PhoneWatcher
+        for method, arguments in (
+                (watcher.deviceBrowser_didAddDevice_moreComing_, 3),
+                (watcher.didDownloadFile_error_options_contextInfo_, 4)):
+            self.assertTrue(method.signature.startswith(b"v@:@"), method.signature)
+            self.assertEqual(method.selector.count(b":"), arguments)
+        self.assertEqual(
+            watcher.didReceiveDownloadProgressForFile_downloadedBytes_maxBytes_.signature,
+            b"v@:@qq")
+
+    def test_conversation_with_a_stand_in_phone(self):
+        import ImageCaptureCore as ic
+        from Foundation import NSDate, NSError, NSObject
+
+        class StandInFile(NSObject):
+            def name(self): return self.n
+            def fileSize(self): return 10
+            def creationDate(self): return NSDate.dateWithTimeIntervalSince1970_(1e9)
+
+        class StandInPhone(NSObject):
+            def name(self): return "Mein iPhone"
+            def type(self): return ic.ICDeviceTypeCamera | ic.ICDeviceLocationTypeLocal
+            def transportType(self): return ic.ICTransportTypeUSB
+            def productKind(self): return "iPhone"
+            def capabilities(self): return [ic.ICCameraDeviceSupportsHEIF]
+            def mediaPresentation(self): return self.presentation
+            def setMediaPresentation_(self, value): self.presentation = value
+            def isAccessRestrictedAppleDevice(self): return self.locked
+            def iCloudPhotosEnabled(self): return True
+            def contentCatalogPercentCompleted(self): return 50
+            def mediaFiles(self): return self.media
+            def contents(self): return []
+            def setDelegate_(self, delegate): self.delegate_ = delegate
+            def cancelDownload(self): pass
+            def requestCloseSession(self): pass
+
+            def requestOpenSession(self):
+                error = NSError.errorWithDomain_code_userInfo_(
+                    "test", ic.ICReturnDeviceIsPasscodeLocked, None)
+                self.delegate_.device_didOpenSessionWithError_(
+                    self, error if self.locked else None)
+                if not self.locked:
+                    self.delegate_.deviceDidBecomeReadyWithCompleteContentCatalog_(self)
+
+            def requestDownloadFile_options_downloadDelegate_didDownloadSelector_contextInfo_(
+                    self, file, options, delegate, _selector, _context):
+                if file.name() == "IMG_2.HEIC":
+                    error = NSError.errorWithDomain_code_userInfo_(
+                        "test", ic.ICReturnDownloadFailed, None)
+                    delegate.didDownloadFile_error_options_contextInfo_(
+                        file, error, {}, None)
+                    return
+                folder = options[ic.ICDownloadsDirectoryURL].path()
+                Path(folder, file.name()).write_bytes(b"0123456789")
+                delegate.didReceiveDownloadProgressForFile_downloadedBytes_maxBytes_(
+                    file, 5, 10)
+                delegate.didDownloadFile_error_options_contextInfo_(file, None, {}, None)
+
+        phone = StandInPhone.alloc().init()
+        phone.locked = True
+        phone.presentation = ic.ICMediaPresentationConvertedAssets
+        phone.media = []
+        for i in (1, 2):
+            file = StandInFile.alloc().init()
+            file.n = f"IMG_{i}.HEIC"
+            phone.media.append(file)
+
+        watcher = self.connect()
+        watcher.open()
+        watcher.deviceBrowser_didAddDevice_moreComing_(watcher.browser, phone, False)
+        self.assertTrue(self.wait_for(watcher, "device")["locked"])
+        phone.locked = False
+        watcher.cameraDeviceDidRemoveAccessRestriction_(phone)
+        ready = self.wait_for(watcher, "ready")
+        self.assertEqual(ready["files"], [(0, "IMG_1.HEIC", 10, 1e9),
+                                          (1, "IMG_2.HEIC", 10, 1e9)])
+        self.assertTrue(ready["icloud"])
+        self.assertEqual(phone.presentation, ic.ICMediaPresentationOriginalAssets)
+
+        self.root.joinpath("out").mkdir()
+        watcher.save(0, str(self.root / "out"))
+        watcher.save(1, str(self.root / "out"))
+        self.assertEqual(self.wait_for(watcher, "bytes")["done"], 5)
+        self.assertEqual(self.wait_for(watcher, "saved")["id"], 0)
+        self.assertEqual(self.wait_for(watcher, "failed")["id"], 1)
+        self.assertTrue((self.root / "out" / "IMG_1.HEIC").exists())
+
+        # A photo is taken while the phone is still plugged in.
+        self.sent.clear()
+        file = StandInFile.alloc().init()
+        file.n = "IMG_3.HEIC"
+        phone.media.append(file)
+        watcher.cameraDevice_didAddItems_(phone, [file])
+        ready = self.wait_for(watcher, "ready")
+        self.assertEqual([f[:2] for f in ready["files"]],
+                         [(0, "IMG_1.HEIC"), (1, "IMG_2.HEIC"), (2, "IMG_3.HEIC")])
+        watcher.didRemoveDevice_(phone)
+        self.wait_for(watcher, "gone")
+
+
+try:
+    import PySide6  # noqa: F401
+except ImportError:
+    PySide6 = None
+
+
+@unittest.skipUnless(PySide6, "needs PySide6")
+class TestWindow(TempDirs):
+    """Clicks through the app the way its users do.
+
+    With FOLDERBUDDY_SCREENSHOTS=folder every screen is saved as a picture.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        if sys.platform != "darwin":
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        # A window that hangs says where, instead of blocking the build.
+        faulthandler.dump_traceback_later(90, exit=True)
+        import app
+        cls.app = app
+        cls.qt = app.QApplication.instance() or app.create_app()
+
+    def setUp(self):
+        super().setUp()
+        faulthandler.dump_traceback_later(90, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+        self.home = self.root / "home"
+        self.dest = self.home / "Pictures" / "Fotos"
+        self.camera_roll = self.root / "DCIM"
+        (self.home / "Downloads").mkdir(parents=True)
+        self.opened = []
+        env = {"HOME": str(self.home), "USERPROFILE": str(self.home),
+               "APPDATA": str(self.home), iphone.FAKE_FOLDER: str(self.camera_roll)}
+        for patcher in (patch.dict(os.environ, env),
+                        patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True),
+                        patch.object(fb, "open_folder", self.opened.append)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def photos(self, folder: Path, count: int, start: int = 1) -> None:
+        from PySide6.QtGui import QColor, QImage
+        for i in range(start, start + count):
+            image = QImage(80, 60, QImage.Format.Format_RGB32)
+            image.fill(QColor.fromHsv(i * 47 % 360, 150, 200))
+            path = folder / f"IMG_{i}.JPG"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            image.save(str(path))
+            exif = b"Exif\0\0" + tiff(f"2026:{12 - i % 2}:{1 + i % 28:02d} 10:00:00")
+            data = path.read_bytes()
+            path.write_bytes(data[:2] + b"\xff\xe1" + struct.pack(">H", len(exif) + 2)
+                             + exif + data[2:])
+
+    def window(self, plan="delay=0.02"):
+        os.environ["FOLDERBUDDY_FAKE_IPHONE_PLAN"] = plan
+        window = self.app.Window()
+        window.show()
+        self.addCleanup(window.close)
+        self.window_ = window
+        return window
+
+    def run_window(self, condition, seconds) -> None:
+        """Let the window live, with the same event loop as in the real app,
+        until the condition is met or the time is up."""
+        from PySide6.QtCore import QEventLoop, QTimer
+        loop, timer = QEventLoop(), QTimer(interval=5)
+        end = time.monotonic() + seconds
+        timer.timeout.connect(
+            lambda: loop.quit() if condition() or time.monotonic() > end else None)
+        timer.start()
+        loop.exec()
+        timer.stop()
+
+    def wait_for(self, condition, seconds=20):
+        self.run_window(condition, seconds)
+        self.assertTrue(condition(), f"timeout: {self.where()}")
+        self.check_yellow()
+
+    def where(self) -> str:
+        """The text of the current screen."""
+        return " | ".join(w.accessibleName() for w in
+                          self.window_.screens.currentWidget().findChildren(self.app.QLabel)
+                          if w.isVisible() and w.accessibleName())
+
+    def wait_until(self, text: str) -> str:
+        self.wait_for(lambda: text in self.where())
+        return self.where()
+
+    def check_yellow(self):
+        """The one rule: never more than one yellow button."""
+        yellow = [b for b in self.window_.screens.currentWidget().findChildren(
+                      self.app.QPushButton)
+                  if b.isVisible() and b.property("role") == "next"]
+        self.assertLessEqual(len(yellow), 1)
+        return yellow
+
+    def press_yellow(self, text: str):
+        yellow = self.check_yellow()
+        self.assertEqual([b.text() for b in yellow], [text])
+        yellow[0].click()
+
+    def shot(self, name: str):
+        folder = os.environ.get("FOLDERBUDDY_SCREENSHOTS")
+        if folder:
+            self.run_window(lambda: False, .4)
+            Path(folder).mkdir(parents=True, exist_ok=True)
+            self.window_.grab().save(str(Path(folder, f"{name}.png")))
+
+    # ------------------------------------------------------------------
+
+    def test_iphone(self):
+        self.photos(self.camera_roll, 14)
+        window = self.window("delay=0.1,icloud=1")
+        self.shot("1 Start")
+        self.wait_for(lambda: window.start.phone.note)
+        self.shot("2 Start mit iPhone")
+        window.start.phone.click()
+        self.shot("3 iPhone")
+        text = self.wait_until("14 neue Fotos")
+        self.assertIn("iCloud-Fotos eingeschaltet", text)
+        self.shot("4 Gefunden")
+        self.press_yellow("Jetzt übertragen")
+        self.assertEqual(window.screen_name, "TransferScreen")
+        text = self.wait_until("Fertig!")
+        self.assertIn("14 Fotos sind jetzt auf dem Mac.", text)
+        self.assertEqual(len(self.tree()), 14)
+        self.assertEqual(len(list(self.camera_roll.iterdir())), 14)
+        self.assertEqual(len(window.message.print.photos), 3)
+        self.shot("5 Fertig")
+        self.press_yellow("Fotos ansehen")
+        self.assertEqual(self.opened, [self.dest])
+        # Once more: nothing new.
+        window.message.other.click()
+        window.start.phone.click()
+        self.wait_until("Alles schon auf dem Mac")
+
+    def test_cable_pulled_and_plugged_in_again(self):
+        self.photos(self.camera_roll, 6)
+        window = self.window("delay=0.02,unplug=2")
+        window.start.phone.click()
+        self.wait_until("6 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        text = self.wait_until("nicht mehr verbunden")
+        self.assertIn("2 Fotos sind schon sicher auf dem Mac", text)
+        self.shot("6 Kabel weg")
+        self.press_yellow("Weiter übertragen")
+        self.wait_until("Schließ dein iPhone an")
+
+    def test_photo_taken_while_the_phone_is_plugged_in(self):
+        self.photos(self.camera_roll, 2)
+        window = self.window()
+        window.start.phone.click()
+        self.wait_until("2 neue Fotos")
+        extra = [(f.id, f.name, f.size, f.when) for f in window.phone.files]
+        extra.append((99, "IMG_3.JPG", 1234, None))
+        window.phone._handle({"type": "ready", "icloud": False, "files": extra})
+        self.wait_until("3 neue Fotos")
+        # Cable pulled before pressing the button: back to "plug it in".
+        window.phone._handle({"type": "gone"})
+        self.wait_until("Schließ dein iPhone an")
+
+    def test_quitting_in_the_middle(self):
+        """No half-copied file may stay behind."""
+        self.photos(self.camera_roll, 30)
+        window = self.window("delay=0.3")
+        window.start.phone.click()
+        self.wait_until("30 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("Foto 3 von 30")
+
+        class Box(self.app.QMessageBox):    # presses "Beenden"
+            def exec(self): pass
+            def clickedButton(self): return self.buttons()[1]
+        with patch.object(self.app, "QMessageBox", Box):
+            self.assertTrue(window.close())
+        self.assertTrue(window.idle.is_set())
+        self.assertFalse(list(self.dest.rglob("*.partial")))
+        self.assertLess(0, len(self.tree()))
+
+    def test_no_stray_windows(self):
+        self.window().show_settings()
+        self.run_window(lambda: False, .2)
+        visible = [w for w in self.qt.topLevelWidgets() if w.isVisible()]
+        self.assertEqual(visible, [self.window_])
+
+    def test_downloads(self):
+        self.photos(self.home / "Downloads" / "iCloud-Fotos", 5)
+        self.photos(self.home / "Downloads", 1, start=20)
+        window = self.window()
+        window.start.mac.click()
+        self.wait_for(lambda: window.screen_name == "DownloadsScreen")
+        self.shot("7 Downloads")
+        rows = [window.downloads.rows.itemAt(i).widget() for i in range(2)]
+        self.assertEqual({r.text() for r in rows}, {"iCloud-Fotos", "Einzelne Fotos"})
+        next(r for r in rows if r.text() == "iCloud-Fotos").click()
+        self.wait_until("5 neue Fotos")
+        # Back goes to the list, not to the start.
+        window.message.back.click()
+        self.assertEqual(window.screen_name, "DownloadsScreen")
+        next(r for r in rows if r.text() == "iCloud-Fotos").click()
+        self.shot("8 Ordner")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("5 Fotos sind jetzt auf dem Mac.")
+        self.assertEqual(len(self.tree()), 5)
+        self.assertTrue((self.home / "Downloads" / "iCloud-Fotos" / "IMG_1.JPG").exists())
+
+    def test_no_downloads(self):
+        make(self.home / "Downloads" / "Rechnung.pdf", b"%PDF")
+        window = self.window()
+        window.start.mac.click()
+        self.wait_until("In „Downloads“ sind keine Fotos")
+        self.shot("9 Keine Downloads")
+
+    def test_dropped_zip_and_files(self):
+        self.photos(self.root / "in", 3)
+        archive = self.root / "Fotos.zip"
+        with zipfile.ZipFile(archive, "w") as z:
+            for path in (self.root / "in").iterdir():
+                z.write(path, path.name)
+        window = self.window()
+        window.use_paths([archive])
+        self.wait_until("3 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("Fertig!")
+        window.use_paths(sorted((self.root / "in").iterdir()))
+        self.wait_until("Alles schon auf dem Mac")
+        window.use_paths([make(self.root / "kaputt.zip", b"no zip")])
+        self.wait_until("Diese ZIP-Datei ist beschädigt")
+        (self.root / "leer").mkdir()
+        window.use_paths([self.root / "leer"])
+        self.wait_until("Hier sind keine Fotos")
+
+    def test_one_photo_is_singular(self):
+        self.photos(self.root / "in", 1)
+        window = self.window()
+        window.use_paths([self.root / "in"])
+        self.wait_until("1 neues Foto")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("1 Foto ist jetzt auf dem Mac.")
+
+    def test_file_that_cannot_be_copied(self):
+        self.photos(self.camera_roll, 4)
+        window = self.window("delay=0.02,fail=IMG_3")
+        window.start.phone.click()
+        self.wait_until("4 neue Fotos")
+        with patch.object(sources.time, "sleep", lambda s: None):
+            self.press_yellow("Jetzt übertragen")
+            text = self.wait_until("Fast alles hat geklappt")
+        self.assertIn("3 Fotos sind auf dem Mac. Eine Datei ließ sich nicht", text)
+        self.assertIn("IMG_3.JPG", text)
+        self.shot("10 Eine Datei fehlt")
+
+    def test_cancel(self):
+        self.photos(self.camera_roll, 30)
+        window = self.window("delay=0.3")
+        window.start.phone.click()
+        self.wait_until("30 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("Foto 3 von 30")
+        window.transfer.stop.click()
+        self.assertIn("Wird abgebrochen", self.where())
+        self.wait_until("Den Rest kannst du jederzeit nachholen.")
+        self.assertLess(0, len(self.tree()))
+        self.assertLess(len(self.tree()), 30)
+
+    def test_not_enough_space(self):
+        self.photos(self.root / "in", 2)
+        window = self.window()
+        window.use_paths([self.root / "in"])
+        self.wait_until("2 neue Fotos")
+        with patch.object(sources.shutil, "disk_usage",
+                          lambda _p: shutil._ntuple_diskusage(10, 10, 0)):
+            self.press_yellow("Jetzt übertragen")
+            self.wait_until("Auf dem Mac ist zu wenig Platz")
+
+    def test_drive_is_missing(self):
+        self.photos(self.root / "in", 2)
+        window = self.window()
+        window.settings["dest"] = str(self.root / "Volumes" / "Backup" / "Fotos")
+        with patch.object(self.app, "drive_of",
+                          lambda p: self.root / "Volumes" / "Backup"):
+            window.use_paths([self.root / "in"])
+            self.wait_until("Die Festplatte „Backup“ fehlt")
+            self.shot("11 Festplatte fehlt")
+            (self.root / "Volumes" / "Backup").mkdir(parents=True)
+            self.press_yellow("Noch einmal versuchen")
+            self.wait_until("2 neue Fotos")
+
+    def test_settings(self):
+        window = self.window()
+        window.show_settings()
+        screen = window.settings_screen
+        self.assertEqual(screen.dest.text(), str(self.dest))
+        screen.suffix.setText("Mama")
+        screen.months.setCurrentIndex(screen.months.findData("number"))
+        self.assertIn(f"{datetime.now().year}_Mama", self.where())
+        self.shot("12 Einstellungen")
+        self.press_yellow("Speichern")
+        self.assertEqual(self.app.load_settings(), {
+            "dest": str(self.dest), "year_suffix": "Mama",
+            "month_style": "number", "copy": True})
+
+    def test_previews_are_the_right_way_up(self):
+        """iPhones store portrait photos lying on their side, plus a note."""
+        self.photos(self.root, 1)
+        jpg = self.root / "IMG_1.JPG"
+        side = b"II*\0" + struct.pack("<IHHHIII", 8, 1, 0x0112, 3, 1, 6, 0)
+        data = jpg.read_bytes()
+        data = data[:2] + b"\xff\xe1" + struct.pack(">H", len(side) + 8) \
+            + b"Exif\0\0" + side + data[data.index(b"\xff\xdb"):]
+        portrait = make(self.root / "portrait.jpg", data)
+        image = self.app.preview(portrait)
+        self.assertGreater(image.height(), image.width())
+        if sys.platform == "darwin":
+            heic = self.root / "portrait.heic"
+            subprocess.run(["sips", "-s", "format", "heic", str(portrait),
+                            "--out", str(heic)], check=True, capture_output=True)
+            image = self.app.preview(heic)
+            self.assertGreater(image.height(), image.width())
+
+    def test_wording(self):
+        amount = self.app.amount
+        self.assertEqual(amount(57, 3, new=True), "57 neue Fotos und 3 Videos")
+        self.assertEqual(amount(1, 1, new=True), "1 neues Foto und 1 Video")
+        self.assertEqual(amount(0, 1, new=True), "1 neues Video")
+        self.assertEqual(amount(1234, 0), "1.234 Fotos")
+        self.assertEqual(self.app.readable(self.home / "Pictures" / "Fotos"),
+                         "Bilder › Fotos")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

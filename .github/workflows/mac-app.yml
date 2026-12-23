@@ -1,0 +1,72 @@
+# Builds FolderBuddy.dmg on one of GitHub's Macs and tries it out there.
+# Result: github.com/<you>/FolderBuddy -> Actions -> newest run -> Artifacts
+name: Mac app
+
+on:
+  push:
+    branches: [main, mac-app]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:    # a newer push replaces the older build
+  group: mac-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # One app for all Macs: it contains the code for Intel and for Apple chips.
+    # The Intel machines have shorter queues. Not macos-26-intel: the icon
+    # service hangs there, and with it every window (December 2026).
+    name: Build and test
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Build
+        run: sh mac/build.sh
+        env:
+          FOLDERBUDDY_ARCH: universal2
+      # Two processes, as in real life: the window never loads ImageCaptureCore.
+      - name: Tests for sorting, sources and iPhone
+        run: >
+          python -X faulthandler -m unittest test_main test_app.TestDates
+          test_app.TestSources test_app.TestIPhone test_app.TestImageCaptureCore
+      - name: Tests for the window
+        run: python -X faulthandler -m unittest -v test_app.TestWindow
+        env:
+          FOLDERBUDDY_SCREENSHOTS: screenshots
+      - name: Try the finished app
+        run: sh mac/try_app.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FolderBuddy
+          path: dist/FolderBuddy.dmg
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots
+          path: screenshots
+
+  apple-chip:
+    name: Try it on an Apple chip
+    needs: build
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: FolderBuddy
+          path: dist
+      - run: sh mac/get_exiftool.sh
+      - run: sh mac/try_app.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-apple-chip
+          path: screenshots

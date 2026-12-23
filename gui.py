@@ -234,7 +234,7 @@ class FolderBuddyApp:
         if not suffix:
             messagebox.showwarning("FolderBuddy", "Bitte einen Namen für die Jahresordner eingeben.")
             return
-        if not fb.find_exiftool():
+        if not fb.exiftool_command():
             messagebox.showerror("FolderBuddy", str(fb.ExiftoolMissing()))
             return
         if not dry_run and self.delete_var.get():

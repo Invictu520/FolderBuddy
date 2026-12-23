@@ -19,6 +19,35 @@ It **skips duplicates** anywhere in the destination tree (so manually curated fo
 
 ---
 
+## 🍎 The simple Mac app
+
+For people who want their photos on the Mac and nothing else. Two choices (iPhone or folder), one yellow button that is always the next step, German texts.
+
+- **iPhone on the cable**, no detour through a folder. Only new photos are copied, nothing on the phone is ever changed.
+- **Downloads from the cloud:** finds folders, ZIP files and loose photos in *Downloads* by itself and shows what's new. Any other folder can be picked or dropped into the window.
+- Sorts into `Bilder/Fotos/2026/12_Dezember` unless set otherwise under *Einstellungen*.
+- Nothing to install: Python and exiftool are inside the app.
+
+**Get it:** GitHub builds it on every push (*Actions* → newest run → *Artifacts* → `FolderBuddy`), or run `sh mac/build.sh` on a Mac. One file for Intel and Apple chips, macOS 14 or newer.
+
+**First start:** the app isn't notarized by Apple, so macOS blocks it once. Open it, close the warning, then go to *Systemeinstellungen → Datenschutz & Sicherheit* and click *Dennoch öffnen*.
+
+**iCloud:** if the iPhone saves space with "iPhone-Speicher optimieren", some originals exist only in the cloud and can't come over the cable. Download those at icloud.com and use the folder option.
+
+**Try it without an iPhone** (also on Windows): `pip install PySide6-Essentials`, set `FOLDERBUDDY_FAKE_IPHONE` to a folder with photos, then `python app.py`.
+
+| File | What it does |
+|---|---|
+| `app.py` | The window |
+| `sources.py` | iPhone, folder and ZIP file; finds out what's new |
+| `iphone.py`, `iphone_mac.py` | Access to the iPhone through Apple's ImageCaptureCore |
+| `main.py` | Sorting, duplicate check, safe copying (shared with everything below) |
+| `mac/` | Build scripts and the script that draws the pictures |
+
+The app contains [exiftool](https://exiftool.org) by Phil Harvey (Perl license), [Qt for Python](https://doc.qt.io/qtforpython) (LGPL) and the font [Atkinson Hyperlegible Next](https://www.brailleinstitute.org/freefont/) (OFL).
+
+---
+
 ## 🖱️ Quick Start (window)
 
 1. Put `exiftool.exe` (plus its `exiftool_files` folder) next to `main.py`. No PATH setup needed.
@@ -79,7 +108,7 @@ All options (defaults come from `folderbuddy.ini`):
 --dest, -d         Destination root folder.
 --year-suffix      Appended to year folder: <year>_<suffix>.   [default: Daniel]
 --copy/--no-copy   Copy instead of moving the files (--no-copy = move).
---month-style      name (March) or number (03_March).          [default: name]
+--month-style      name (March), number (03_March) or german (03_März). [default: name]
 --dry-run          Print what would happen without touching any files.
 --log-file         CSV log of every action (created/appended).
 --cache-file       Hash cache JSON path. [default: <dest>/.folderbuddy_cache.json]

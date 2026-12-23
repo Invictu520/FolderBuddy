@@ -1,0 +1,533 @@
+"""
+FolderBuddy — where new photos come from: the iPhone, a folder, or a ZIP file.
+
+All three look the same to the app. A source lists its photos (`items`) and
+hands them over one by one (`fetch`). `check()` compares that list with what is
+already in the destination, `transfer()` brings over the rest in small batches,
+so a pulled cable or a full disk never costs more than the current photo.
+
+No window code in here; app.py does that.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import shutil
+import tempfile
+import time
+import zipfile
+import zlib
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime
+from itertools import islice
+from pathlib import Path
+from typing import Callable
+
+import iphone
+import main as fb
+
+log = logging.getLogger("folderbuddy")
+
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".hevc", ".webm", ".3gp",
+                    ".wmv", ".m4v", ".mts", ".m2ts"}
+
+# A batch is sorted into the destination as soon as it has this many files or
+# bytes.
+BATCH_FILES = 12
+BATCH_BYTES = 300_000_000
+SPARE_BYTES = 500_000_000   # never fill the disk completely
+
+
+class NotEnoughSpace(Exception):
+    def __init__(self, needed: int, free: int):
+        super().__init__(f"needed {needed}, free {free}")
+        self.needed, self.free = needed, free
+
+
+class DestinationGone(Exception):
+    """The destination drive isn't there (any more)."""
+
+
+class BadSource(Exception):
+    """The ZIP file is damaged or protected. The text is meant for the user."""
+
+
+def is_media(name: str) -> bool:
+    base = os.path.basename(name)
+    return (not base.startswith(".")
+            and os.path.splitext(base)[1].lower() in fb.SUPPORTED_EXTENSIONS)
+
+
+def is_video(name: str) -> bool:
+    return os.path.splitext(name)[1].lower() in VIDEO_EXTENSIONS
+
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Item:
+    name: str
+    size: int
+    ref: object                     # Path, ZipInfo or PhoneFile
+    mtime: float | None = None      # file date the copy will have
+    taken: float | None = None      # capture time (only the phone knows it)
+
+
+class FolderSource:
+    """Photos that are ordinary files on this computer."""
+
+    is_phone = False
+
+    def __init__(self, paths: list[Path], title: str, keep_originals: bool = True):
+        self.paths = paths
+        self.title = title
+        self.keep_originals = keep_originals
+
+    @classmethod
+    def from_folder(cls, folder: Path, limit: int | None = None, **kwargs
+                    ) -> "FolderSource":
+        files = (p for p in fb.walk_files(folder) if is_media(p.name))
+        return cls(list(islice(files, limit)), folder.name, **kwargs)
+
+    def items(self) -> list[Item]:
+        result = []
+        for path in self.paths:
+            try:
+                stat = path.stat()
+            except OSError as e:
+                log.warning("Kann %s nicht lesen: %s", path, e)
+                continue
+            result.append(Item(path.name, stat.st_size, path, stat.st_mtime))
+        return result
+
+
+class ZipSource:
+    """A download from iCloud or Google that is still zipped."""
+
+    is_phone = False
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.title = path.stem
+
+    def items(self) -> list[Item]:
+        try:
+            with zipfile.ZipFile(self.path) as archive:
+                return [Item(os.path.basename(info.filename), info.file_size, info,
+                             self._mtime(info))
+                        for info in archive.infolist()
+                        if not info.is_dir() and is_media(info.filename)
+                        and not info.filename.startswith("__MACOSX/")]
+        except (zipfile.BadZipFile, OSError, NotImplementedError) as e:
+            log.warning("ZIP-Datei %s nicht lesbar: %s", self.path, e)
+            raise BadSource("Diese ZIP-Datei ist beschädigt. "
+                            "Lade sie am besten noch einmal herunter.") from e
+
+    @staticmethod
+    def _mtime(info: zipfile.ZipInfo) -> float | None:
+        if info.date_time[0] <= 1980:  # 1980 means "no date" in a ZIP file
+            return None
+        try:
+            return datetime(*info.date_time).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    def fetch(self, item: Item, folder: Path,
+              on_bytes: Callable[[int], None] | None = None,
+              cancelled: Callable[[], bool] | None = None) -> list[Path]:
+        info: zipfile.ZipInfo = item.ref
+        target = folder / item.name
+        try:
+            with zipfile.ZipFile(self.path) as archive, \
+                    archive.open(info) as packed, open(target, "wb") as out:
+                while chunk := packed.read(fb.HASH_BLOCK_SIZE):
+                    if cancelled is not None and cancelled():
+                        raise fb.Cancelled
+                    out.write(chunk)
+                    if on_bytes is not None:
+                        on_bytes(len(chunk))
+        except RuntimeError as e:  # zipfile's way of saying "needs a password"
+            raise BadSource("Diese ZIP-Datei ist mit einem Passwort geschützt.") from e
+        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+            raise iphone.SaveFailed(f"in der ZIP-Datei beschädigt ({e})") from e
+        if item.mtime is not None:
+            os.utime(target, (item.mtime, item.mtime))
+        return [target]
+
+
+class PhoneSource:
+    """An iPhone on the cable."""
+
+    is_phone = True
+    title = "iPhone"
+
+    def __init__(self, phone: iphone.IPhone):
+        self.phone = phone
+        self.failed_in_a_row = 0
+
+    def items(self) -> list[Item]:
+        return [Item(f.name, f.size, f, f.when, f.when)
+                for f in self.phone.files if is_media(f.name)]
+
+    def fetch(self, item: Item, folder: Path,
+              on_bytes: Callable[[int], None] | None = None,
+              cancelled: Callable[[], bool] | None = None) -> list[Path]:
+        attempts = 0
+        while True:
+            try:
+                saved = self.phone.save(item.ref, folder, on_bytes, cancelled)
+                break
+            except iphone.SaveCancelled:
+                raise fb.Cancelled from None
+            except iphone.SaveFailed as e:
+                log.warning("%s: %s", item.name, e)
+                if self.phone.state == iphone.LOCKED:
+                    self._wait_until_unlocked(cancelled)
+                    continue
+                attempts += 1
+                if attempts < 2:
+                    time.sleep(1)
+                    continue
+                self.failed_in_a_row += 1
+                if self.failed_in_a_row == 3:
+                    self.failed_in_a_row = 0
+                    raise iphone.PhoneStuck from e
+                raise
+        self.failed_in_a_row = 0
+        if item.taken:  # for the few files without a capture date inside
+            for path in saved:
+                os.utime(path, (item.taken, item.taken))
+        return [p for p in saved if is_media(p.name)]
+
+    def _wait_until_unlocked(self, cancelled: Callable[[], bool] | None) -> None:
+        while self.phone.state == iphone.LOCKED:
+            if cancelled is not None and cancelled():
+                raise fb.Cancelled
+            time.sleep(0.2)
+
+
+Source = FolderSource | ZipSource | PhoneSource
+
+
+# ---------------------------------------------------------------------------
+# What is new?
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Check:
+    new: list[Item] = field(default_factory=list)
+    known: int = 0      # photos (not files) that are already there
+    photos: int = 0
+    videos: int = 0
+    bytes: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.photos + self.videos
+
+
+def count_media(items: list[Item]) -> tuple[int, int]:
+    """(photos, videos) as a person would count them.
+
+    A Live Photo is a photo plus a three-second video of the same name; that
+    is one photo.
+    """
+    photos: dict[str, list[Item]] = defaultdict(list)
+    for item in items:
+        if not is_video(item.name):
+            photos[os.path.splitext(item.name)[0].lower()].append(item)
+
+    def is_live_photo(video: Item) -> bool:
+        stem, ext = os.path.splitext(video.name)
+        if ext.lower() != ".mov":
+            return False
+        return any(video.taken is None or photo.taken is None
+                   or abs(video.taken - photo.taken) < 10
+                   for photo in photos.get(stem.lower(), []))
+
+    videos = [i for i in items if is_video(i.name) and not is_live_photo(i)]
+    return sum(len(p) for p in photos.values()), len(videos)
+
+
+def _crc32(path: Path) -> int | None:
+    crc = 0
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(fb.HASH_BLOCK_SIZE):
+                crc = zlib.crc32(chunk, crc)
+    except OSError:
+        return None
+    return crc
+
+
+def check(source: Source, importer: fb.Importer,
+          cancelled: Callable[[], bool] | None = None) -> Check:
+    """Which photos of this source aren't in the destination yet?
+
+    Name and size alone don't prove it's the same photo: cameras reuse names
+    after 9999 pictures and some pad all files to the same few sizes. So the
+    file date has to match as well; if it doesn't, the contents decide. Files on
+    an iPhone have no padding, there name and size are enough, and nothing has
+    to come over the cable just to be compared.
+    """
+    there: dict[tuple[str, int], list[str]] = defaultdict(list)
+    for rel, entry in importer.cache.entries.items():
+        name = os.path.basename(rel).lower()
+        there[name, entry.size].append(rel)
+        # IMG_0001_1.HEIC may be an IMG_0001.HEIC that got a new name because
+        # another one was there already.
+        original = re.sub(r"_\d+(?=\.[^.]+$)", "", name)
+        if original != name:
+            there[original, entry.size].append(rel)
+
+    def is_there(item: Item) -> bool:
+        candidates = there.get((item.name.lower(), item.size), [])
+        if source.is_phone:
+            return bool(candidates)
+        if item.mtime is not None and any(
+                abs(importer.cache.entries[rel].mtime - item.mtime) < 3
+                for rel in candidates):
+            return True
+        # The checksum is in the ZIP's table of contents: no need to unpack.
+        return isinstance(item.ref, zipfile.ZipInfo) and any(
+            _crc32(importer.dest / rel) == item.ref.CRC for rel in candidates)
+
+    new, known = [], []
+    listed = set()                                         # for ZIP and phone
+    by_size: dict[int, list[Path | str]] = defaultdict(list)  # for local files
+    for item in source.items():
+        if cancelled is not None and cancelled():
+            raise fb.Cancelled
+        if not isinstance(item.ref, Path):
+            # Google puts a photo into the ZIP once per album it is in.
+            key = (item.name.lower(), item.size,
+                   getattr(item.ref, "CRC", None), item.taken)
+            if key in listed:
+                continue
+            listed.add(key)
+        if is_there(item):
+            known.append(item)
+            continue
+        if isinstance(item.ref, Path):
+            hashes = importer.cache.hashes_for_size(item.size)
+            if hashes or by_size[item.size]:
+                try:
+                    sha1 = fb.compute_hash(item.ref)
+                    others = {h if isinstance(h, str) else fb.compute_hash(h)
+                              for h in by_size[item.size]}
+                except OSError:  # let the transfer report it
+                    new.append(item)
+                    continue
+                by_size[item.size] = list(others | {sha1})
+                if sha1 in hashes:
+                    known.append(item)
+                    continue
+                if sha1 in others:  # the same photo twice in this folder
+                    continue
+            else:
+                by_size[item.size].append(item.ref)
+        new.append(item)
+
+    photos, videos = count_media(new)
+    return Check(new, sum(count_media(known)), photos, videos,
+                 sum(i.size for i in new))
+
+
+# ---------------------------------------------------------------------------
+# Transfer
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Progress:
+    files: int          # finished
+    total_files: int
+    bytes: int
+    total_bytes: int
+    latest: Path | None = None  # newest file in the destination
+
+
+@dataclass
+class Result:
+    photos: int = 0
+    videos: int = 0
+    failed: list[str] = field(default_factory=list)
+    folders: list[Path] = field(default_factory=list)   # month folders with news
+    latest: list[Path] = field(default_factory=list)    # up to three new photos
+    ended: str = "done"     # "done", "cancelled", "unplugged" or "stuck"
+
+    @property
+    def total(self) -> int:
+        return self.photos + self.videos
+
+
+def _check_space(source: Source, items: list[Item], dest: Path) -> None:
+    needed = sum(i.size for i in items) + SPARE_BYTES
+    free = shutil.disk_usage(dest).free
+    if free < needed:
+        raise NotEnoughSpace(needed, free)
+    if items and not isinstance(source, FolderSource):
+        # Everything passes through a temporary folder, one batch at a time.
+        needed = max(i.size for i in items) + BATCH_BYTES + SPARE_BYTES
+        free = shutil.disk_usage(tempfile.gettempdir()).free
+        if free < needed:
+            raise NotEnoughSpace(needed, free)
+
+
+def transfer(source: Source, items: list[Item], importer: fb.Importer,
+             on_progress: Callable[[Progress], None] = lambda p: None,
+             cancelled: Callable[[], bool] = lambda: False) -> Result:
+    """Bring items over and sort them in. Never touches anything on a phone."""
+    _check_space(source, items, importer.dest)
+    result = Result()
+    progress = Progress(0, len(items), 0, max(1, sum(i.size for i in items)))
+    arrived: list[Item] = []
+    folders: dict[Path, None] = {}
+    failed_before = importer.stats.errors
+
+    def on_bytes(n: int) -> None:
+        progress.bytes += n
+        on_progress(progress)
+
+    def on_file(item: Item, outcome: str, target: Path | None) -> None:
+        if outcome == "new":
+            arrived.append(item)
+            folders[target.parent] = None
+            progress.latest = target
+            if not is_video(target.name):
+                result.latest = (result.latest + [target])[-3:]
+        on_progress(progress)
+
+    try:
+        if isinstance(source, FolderSource):
+            _from_folder(source, items, importer, progress, on_bytes, on_file, cancelled)
+        else:
+            _from_afar(source, items, importer, result, progress, on_bytes,
+                       on_file, cancelled)
+    except fb.Cancelled:
+        result.ended = "cancelled"
+    except iphone.PhoneGone:
+        result.ended = "unplugged"
+    except iphone.PhoneStuck:
+        result.ended = "stuck"
+    except OSError:
+        if not importer.dest.is_dir():
+            raise DestinationGone from None
+        raise
+    if result.failed or importer.stats.errors > failed_before:
+        if not importer.dest.is_dir():
+            raise DestinationGone
+
+    result.photos, result.videos = count_media(arrived)
+    if importer.stats.errors > failed_before:
+        result.failed += importer.stats.error_messages[-(importer.stats.errors
+                                                         - failed_before):]
+    result.folders = sorted(folders)
+    return result
+
+
+def _from_folder(source, items, importer, progress, on_bytes, on_file, cancelled):
+    by_path = {item.ref: item for item in items}
+
+    def done(src: Path, outcome: str, target: Path | None) -> None:
+        progress.files += 1
+        on_file(by_path[src], outcome, target)
+
+    paths = list(by_path)
+    for start in range(0, len(paths), 100):
+        importer.add(paths[start:start + 100], copy=source.keep_originals,
+                     on_bytes=on_bytes, on_file=done, cancelled=cancelled)
+        importer.save()
+
+
+def _from_afar(source, items, importer, result, progress, on_bytes, on_file, cancelled):
+    """iPhone and ZIP: copy to a temporary folder first, then sort in."""
+    with tempfile.TemporaryDirectory(prefix="FolderBuddy-") as tmp:
+        batch: dict[Path, Item] = {}
+        batch_bytes = 0
+
+        def sort_in() -> None:
+            nonlocal batch_bytes
+            if batch:
+                importer.add(list(batch), copy=False,
+                             on_file=lambda src, outcome, target:
+                             on_file(batch[src], outcome, target))
+                importer.save()
+            batch.clear()
+            batch_bytes = 0
+
+        try:
+            for number, item in enumerate(items):
+                if cancelled():
+                    raise fb.Cancelled
+                folder = Path(tmp, str(number))
+                folder.mkdir()
+                before = progress.bytes
+                try:
+                    for path in source.fetch(item, folder, on_bytes, cancelled):
+                        batch[path] = item
+                except iphone.SaveFailed as e:
+                    result.failed.append(f"{item.name}: {e}")
+                progress.files += 1
+                progress.bytes = before + item.size
+                on_bytes(0)
+                batch_bytes += item.size
+                if len(batch) >= BATCH_FILES or batch_bytes >= BATCH_BYTES:
+                    sort_in()
+        finally:
+            sort_in()  # what has arrived counts, whatever happened after it
+
+
+# ---------------------------------------------------------------------------
+# Downloads
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Download:
+    """Something with photos in the Downloads folder."""
+    title: str
+    source: Source
+    check: Check
+    when: datetime
+
+
+def find_downloads(folder: Path, importer: fb.Importer,
+                   cancelled: Callable[[], bool] | None = None) -> list[Download]:
+    """Folders, ZIP files and loose photos in Downloads, newest first."""
+    found: list[tuple[str, Source, float]] = []
+    loose: list[tuple[float, Path]] = []
+    for entry in sorted(folder.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        try:
+            stat = entry.stat()
+            when = max(stat.st_mtime, getattr(stat, "st_birthtime", 0))
+            if entry.is_dir():
+                if entry.suffix.lower() in (".app", ".photoslibrary"):
+                    continue
+                found.append((entry.name, FolderSource.from_folder(entry, 20_000), when))
+            elif entry.suffix.lower() == ".zip":
+                found.append((entry.stem, ZipSource(entry), when))
+            elif is_media(entry.name):
+                loose.append((when, entry))
+        except OSError as e:
+            log.warning("Kann %s nicht lesen: %s", entry, e)
+    if loose:
+        found.append(("Einzelne Fotos", FolderSource([p for _, p in loose],
+                                                     "Einzelne Fotos"),
+                      max(when for when, _ in loose)))
+
+    downloads = []
+    for title, source, when in found:
+        try:
+            result = check(source, importer, cancelled)
+        except BadSource:
+            continue
+        if result.new or result.known:
+            downloads.append(Download(title, source, result,
+                                      datetime.fromtimestamp(when)))
+    return sorted(downloads, key=lambda d: d.when, reverse=True)

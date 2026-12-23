@@ -26,7 +26,8 @@ Key features
 * Detects camera cards / cameras (drives with a DCIM folder) as source.
 * German end-of-run summary per month, plus a list of ignored file types.
 
-A simple window for all of this lives in gui.py.
+A window with all options lives in gui.py, the simple Mac app in app.py. Both
+use the `Importer` class below.
 
 Requires: Python 3.9+ and the `exiftool` binary (on PATH or next to this
 script). `tqdm` is optional and only used for progress bars on the console.
@@ -40,16 +41,19 @@ import csv
 import hashlib
 import json
 import logging
+import mmap
 import os
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 from collections import Counter
 from dataclasses import dataclass, asdict, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 try:
     from tqdm import tqdm
@@ -78,9 +82,16 @@ ENGLISH_MONTHS = [
     "July", "August", "September", "October", "November", "December",
 ]
 
+GERMAN_MONTHS = [
+    "Januar", "Februar", "März", "April", "Mai", "Juni",
+    "Juli", "August", "September", "Oktober", "November", "Dezember",
+]
+
 # Capture-time first; ModifyDate / FileModifyDate only as last resort.
+# CreationDate is what iPhones write into videos: unlike CreateDate it survives
+# trimming and re-exporting.
 PRIORITY_KEYS = [
-    "DateTimeOriginal", "DateTimeDigitized", "CreateDate",
+    "DateTimeOriginal", "DateTimeDigitized", "CreationDate", "CreateDate",
     "QuickTime:CreateDate", "MediaCreateDate", "TrackCreateDate",
     "XMP:DateCreated", "XMP:CreateDate",
     "IPTC:DateCreated", "IPTC:DigitalCreationDate",
@@ -89,7 +100,8 @@ PRIORITY_KEYS = [
 
 EXIFTOOL_TAGS = [
     "-EXIF:DateTimeOriginal", "-EXIF:DateTimeDigitized", "-EXIF:CreateDate",
-    "-QuickTime:CreateDate", "-QuickTime:MediaCreateDate", "-QuickTime:TrackCreateDate",
+    "-QuickTime:CreationDate", "-QuickTime:CreateDate",
+    "-QuickTime:MediaCreateDate", "-QuickTime:TrackCreateDate",
     "-XMP:DateCreated", "-XMP:CreateDate",
     "-IPTC:DateCreated", "-IPTC:DigitalCreationDate",
     "-EXIF:ModifyDate", "-FileModifyDate",
@@ -105,13 +117,16 @@ HASH_BLOCK_SIZE = 1 << 20      # 1 MiB
 EXIFTOOL_BATCH_SIZE = 500      # files per exiftool invocation
 DEFAULT_CACHE_NAME = ".folderbuddy_cache.json"
 
-APP_DIR = Path(__file__).resolve().parent
+# Folder with the files that ship with FolderBuddy (exiftool, pictures). In the
+# packaged Mac app that is a folder inside the app.
+APP_DIR = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
 CONFIG_PATH = APP_DIR / "folderbuddy.ini"
 CONFIG_SECTION = "FolderBuddy"
 
 # Month folder styles: "name" -> March (default, matches the existing
-# archive), "number" -> 03_March (sorts correctly in Explorer).
-MONTH_STYLES = ("name", "number")
+# archive), "number" -> 03_March (sorts correctly in Explorer),
+# "german" -> 03_März (the Mac app's default).
+MONTH_STYLES = ("name", "number", "german")
 
 # progress(phase, done, total) — used by the GUI instead of tqdm.
 ProgressFn = Callable[[str, int, int], None]
@@ -191,6 +206,21 @@ def find_exiftool() -> str | None:
     return shutil.which("exiftool")
 
 
+def exiftool_command() -> list[str] | None:
+    """How to start exiftool, or None if there is none.
+
+    The Mac app ships exiftool's Perl version in a folder of its own; macOS
+    brings the Perl that runs it.
+    """
+    script = APP_DIR / "exiftool" / "exiftool"
+    if script.is_file():
+        for perl in ("/usr/bin/perl", shutil.which("perl")):
+            if perl and os.access(perl, os.X_OK):
+                return [perl, str(script)]
+    exe = find_exiftool()
+    return [exe] if exe else None
+
+
 def find_camera_sources(roots: list[Path] | None = None) -> list[Path]:
     """Return DCIM folders on attached drives (SD cards, cameras, USB sticks).
 
@@ -239,6 +269,25 @@ def open_folder(path: Path) -> None:
             subprocess.Popen(["xdg-open", str(path)])
     except OSError as e:
         log.warning("Ordner konnte nicht geöffnet werden: %s", e)
+
+
+def walk_files(root: Path) -> Iterator[Path]:
+    """All files below root, without the junk nobody wants sorted.
+
+    Skips hidden files (macOS leaves a "._IMG_1.JPG" next to every photo on
+    USB drives, which looks like a photo but isn't one) and Apple's photo
+    libraries, which look like a folder but belong to the Photos app.
+    """
+    for folder, subfolders, names in os.walk(root):
+        subfolders[:] = [d for d in subfolders
+                         if not d.startswith(".") and d != "__MACOSX"
+                         and not d.lower().endswith(".photoslibrary")]
+        for name in names:
+            if name.startswith("."):
+                continue
+            path = Path(folder, name)
+            if path.is_file():
+                yield path
 
 
 # ---------------------------------------------------------------------------
@@ -336,9 +385,7 @@ class HashCache:
             progress("Zielordner wird durchsucht…", 0, 0)
 
         on_disk: dict[str, tuple[int, float]] = {}
-        for path in self.dest_root.rglob("*"):
-            if not path.is_file():
-                continue
+        for path in walk_files(self.dest_root):
             if path.suffix.lower() not in supported_exts:
                 continue
             try:
@@ -431,12 +478,141 @@ def _parse_exif_date(data: dict) -> tuple[datetime | None, str | None]:
     return None, None
 
 
+# IMG-20230415-WA0001.jpg, 2023-04-15 12.34.56.jpg, 20230415_123456.mp4 …
+_DATE_IN_NAME = re.compile(
+    r"(?<!\d)((?:19[89]|20\d)\d)([-_.]?)(0[1-9]|1[0-2])\2(0[1-9]|[12]\d|3[01])"
+    r"(?=\d{6}(?!\d)|(?!\d))")
+
+
+def date_from_name(name: str) -> datetime | None:
+    """The date in a file name, if there is a believable one.
+
+    Pictures from WhatsApp and screenshots often carry no capture date, and
+    after a download from the cloud their file date is the day of the download.
+    """
+    m = _DATE_IN_NAME.search(name)
+    if not m:
+        return None
+    try:
+        dt = datetime(int(m[1]), int(m[3]), int(m[4]))
+    except ValueError:  # 31 February
+        return None
+    return dt if dt <= datetime.now() + timedelta(days=1) else None
+
+
+def fallback_date(path: Path) -> tuple[datetime, str]:
+    """Best guess for a file without a capture date: its name, then mtime."""
+    dt = date_from_name(path.name)
+    if dt is not None:
+        return dt, "filename"
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime), "FS:mtime"
+    except OSError:
+        return datetime.now(), "FS:now"
+
+
+# The command line and gui.py insist on exiftool and explain how to get it. The
+# Mac app can't expect that from its users: it sets this to True and carries on
+# with simple_date() should a future macOS no longer bring the Perl that runs
+# exiftool.
+DATES_WITHOUT_EXIFTOOL = False
+
+
+def _tiff_date(data: bytes) -> datetime | None:
+    """DateTimeOriginal (or the next best date) from a raw EXIF block."""
+    order = {b"II*\0": "<", b"MM\0*": ">"}.get(data[:4])
+    if order is None:
+        return None
+
+    def entries(offset: int) -> dict[int, tuple[int, bytes]]:
+        found = {}
+        (count,) = struct.unpack_from(order + "H", data, offset)
+        for i in range(count):
+            tag, _type, n, value = struct.unpack_from(
+                order + "HHI4s", data, offset + 2 + 12 * i)
+            found[tag] = (n, value)
+        return found
+
+    try:
+        main_ifd = entries(struct.unpack_from(order + "I", data, 4)[0])
+        exif = (entries(struct.unpack(order + "I", main_ifd[0x8769][1])[0])
+                if 0x8769 in main_ifd else {})
+        # DateTimeOriginal, DateTimeDigitized, ModifyDate
+        for ifd, tag in ((exif, 0x9003), (exif, 0x9004), (main_ifd, 0x0132)):
+            if tag in ifd:
+                start = struct.unpack(order + "I", ifd[tag][1])[0]
+                text = data[start:start + 19].decode("ascii", "replace")
+                try:
+                    return datetime.strptime(text, "%Y:%m:%d %H:%M:%S")
+                except ValueError:
+                    continue
+    except struct.error:
+        pass
+    return None
+
+
+def _movie_date(data: mmap.mmap) -> datetime | None:
+    """Recording date of a MOV/MP4 file, in local time."""
+    pos = 0
+    while pos + 8 <= len(data):  # look for the "moov" part, often at the end
+        size, kind = struct.unpack_from(">I4s", data, pos)
+        if size == 1:
+            (size,) = struct.unpack_from(">Q", data, pos + 8)
+        if kind == b"moov":
+            moov = data[pos:pos + size]
+            break
+        if size < 8:
+            return None
+        pos += size
+    else:
+        return None
+    if b"com.apple.quicktime.creationdate" in moov:
+        m = re.search(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d{4}", moov)
+        if m:
+            dt = datetime.strptime(m[0].decode(), "%Y-%m-%dT%H:%M:%S%z")
+            return dt.astimezone().replace(tzinfo=None)
+    at = moov.find(b"mvhd")
+    if at < 0:
+        return None
+    seconds = (struct.unpack_from(">Q", moov, at + 8)[0] if moov[at + 4] == 1
+               else struct.unpack_from(">I", moov, at + 8)[0])
+    if not seconds:
+        return None
+    dt = datetime(1904, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=seconds)
+    return dt.astimezone().replace(tzinfo=None)
+
+
+def simple_date(path: Path) -> datetime | None:
+    """Capture date without exiftool, for what phones produce: JPEG, HEIC, PNG,
+    DNG, MOV and MP4."""
+    try:
+        with open(path, "rb") as f, \
+                mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            suffix = path.suffix.lower()
+            if suffix in (".mov", ".mp4", ".m4v", ".3gp"):
+                return _movie_date(data)
+            if suffix == ".png":
+                at = data.find(b"eXIf")
+                return _tiff_date(data[at + 4:at + 65536]) if at >= 0 else None
+            if data[:4] in (b"II*\0", b"MM\0*"):  # DNG and most other raw files
+                return _tiff_date(data[:])
+            at = data.find(b"Exif\0\0")  # JPEG and HEIC
+            while at >= 0:
+                dt = _tiff_date(data[at + 6:at + 6 + 65536])
+                if dt is not None:
+                    return dt
+                at = data.find(b"Exif\0\0", at + 1)
+    except (OSError, ValueError, OverflowError, struct.error):  # e.g. empty file
+        pass
+    return None
+
+
 def read_dates_batch(paths: list[Path], progress: ProgressFn | None = None
                      ) -> dict[Path, tuple[datetime, str]]:
     """Read capture dates for many files in one or a few exiftool calls.
 
-    Falls back to filesystem mtime for any file exiftool can't extract
-    a date from.
+    Falls back to a date in the file name and then to the filesystem mtime
+    for any file exiftool can't extract a date from.
     """
     result: dict[Path, tuple[datetime, str]] = {}
     if not paths:
@@ -460,7 +636,7 @@ def read_dates_batch(paths: list[Path], progress: ProgressFn | None = None
 
         try:
             cmd = [
-                find_exiftool() or "exiftool",
+                *(exiftool_command() or ["exiftool"]),
                 "-charset", "filename=utf8",
                 "-api", "QuickTimeUTC",
                 "-api", "LargeFileSupport=1",
@@ -472,11 +648,21 @@ def read_dates_batch(paths: list[Path], progress: ProgressFn | None = None
             try:
                 r = subprocess.run(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     text=True, encoding="utf-8", errors="replace",
+                    # No black console window flashing up behind the GUI.
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
             except FileNotFoundError:
-                raise ExiftoolMissing()
+                if not DATES_WITHOUT_EXIFTOOL:
+                    raise ExiftoolMissing()
+                log.warning("exiftool ist nicht verfügbar, lese die Daten selbst")
+                for path in chunk:
+                    dt = simple_date(path)
+                    if dt is not None:
+                        result[path] = (dt, "simple")
+                continue
 
             if r.returncode != 0:
                 log.warning("exiftool meldet Code %d: %s",
@@ -497,7 +683,9 @@ def read_dates_batch(paths: list[Path], progress: ProgressFn | None = None
                     if orig is None:
                         continue
                     dt, key = _parse_exif_date(item)
-                    if dt is not None:
+                    # FileModifyDate is only the mtime again: a date in the
+                    # file name is better than that.
+                    if dt is not None and key != "FileModifyDate":
                         result[orig] = (dt, key)
         finally:
             try:
@@ -505,15 +693,9 @@ def read_dates_batch(paths: list[Path], progress: ProgressFn | None = None
             except OSError:
                 pass
 
-    # Filesystem fallback for anything we couldn't read.
     for p in paths:
-        if p in result:
-            continue
-        try:
-            ts = p.stat().st_mtime
-            result[p] = (datetime.fromtimestamp(ts), "FS:mtime")
-        except OSError:
-            result[p] = (datetime.now(), "FS:now")
+        if p not in result:
+            result[p] = fallback_date(p)
 
     return result
 
@@ -522,8 +704,14 @@ def read_dates_batch(paths: list[Path], progress: ProgressFn | None = None
 # Atomic transfer
 # ---------------------------------------------------------------------------
 
+class Cancelled(Exception):
+    """The user pressed "Abbrechen"."""
+
+
 def safe_transfer(src: Path, dst: Path, copy: bool,
-                  expected_hash: str | None = None) -> str:
+                  expected_hash: str | None = None,
+                  on_bytes: Callable[[int], None] | None = None,
+                  cancelled: Callable[[], bool] | None = None) -> str:
     """Copy src -> dst with hash computation; return the SHA-1 of the data.
 
     The file is streamed once into <dst>.partial, with SHA-1 computed during
@@ -532,6 +720,9 @@ def safe_transfer(src: Path, dst: Path, copy: bool,
     partial is removed and the source is left untouched.
 
     If `copy=False`, the source is deleted after a successful rename.
+
+    `on_bytes(n)` is called for every chunk; `cancelled()` is asked in between
+    and stops the copy with `Cancelled`.
 
     Note: hashing during read gives us the source's hash for free, which is
     plenty for dedup. It does not protect against silent disk write
@@ -545,11 +736,15 @@ def safe_transfer(src: Path, dst: Path, copy: bool,
     try:
         with open(src, "rb") as fsrc, open(partial, "wb") as fdst:
             while True:
+                if cancelled is not None and cancelled():
+                    raise Cancelled
                 buf = fsrc.read(HASH_BLOCK_SIZE)
                 if not buf:
                     break
                 fdst.write(buf)
                 h.update(buf)
+                if on_bytes is not None:
+                    on_bytes(len(buf))
         shutil.copystat(src, partial)
         sha1 = h.hexdigest()
         if expected_hash is not None and sha1 != expected_hash:
@@ -590,8 +785,15 @@ def unique_destination(dst_folder: Path, filename: str,
 
 
 def month_folder_name(month: int, style: str = "name") -> str:
+    if style == "german":
+        return f"{month:02d}_{GERMAN_MONTHS[month - 1]}"
     name = ENGLISH_MONTHS[month - 1]
     return f"{month:02d}_{name}" if style == "number" else name
+
+
+def year_folder_name(year: int, suffix: str = "") -> str:
+    """2026_Daniel, or just 2026 without a suffix."""
+    return f"{year}_{suffix}" if suffix else str(year)
 
 
 # ---------------------------------------------------------------------------
@@ -622,15 +824,11 @@ def scan_source(src_folder: Path, exts: set[str]) -> tuple[list[Path], Counter]:
     """Return supported files plus a per-extension count of everything else."""
     files: list[Path] = []
     ignored: Counter = Counter()
-    for path in src_folder.rglob("*"):
-        if not path.is_file():
-            continue
+    for path in walk_files(src_folder):
         suffix = path.suffix.lower()
         if suffix in exts:
             files.append(path)
-        elif (path.name.lower() not in NOISE_FILES
-              and not path.name.startswith(".")
-              and suffix != ".partial"):
+        elif path.name.lower() not in NOISE_FILES and suffix != ".partial":
             ignored[suffix or "(ohne Endung)"] += 1
     return files, ignored
 
@@ -686,6 +884,184 @@ def format_summary(stats: Stats) -> str:
     return "\n".join(lines)
 
 
+class Importer:
+    """Sorts files into one destination folder.
+
+    Opens the destination once (hash cache, CSV log) and can then be fed as
+    often as needed: `run_transfer` hands over everything in one go, the Mac
+    app sends small batches while they arrive from the iPhone.
+
+        with Importer(dest, year_suffix="Daniel") as importer:
+            importer.add(files)
+        print(format_summary(importer.stats))
+    """
+
+    def __init__(self, dest: Path | str, *, year_suffix: str = "",
+                 month_style: str = "name", copy: bool = False,
+                 dry_run: bool = False, log_file: Path | str | None = None,
+                 cache_file: Path | str | None = None, no_cache: bool = False,
+                 quiet: bool = True, progress: ProgressFn | None = None):
+        self.dest = Path(dest).expanduser()
+        self.year_suffix = year_suffix
+        self.month_style = month_style
+        self.copy = copy
+        self.dry_run = dry_run
+        self.no_cache = no_cache
+        self.quiet = quiet
+        self.progress = progress
+        self.log_path = Path(log_file).expanduser() if log_file else None
+        self.cache_path = (Path(cache_file).expanduser() if cache_file
+                           else self.dest / DEFAULT_CACHE_NAME)
+        self.stats = Stats(dry_run=dry_run, copy=copy)
+        self.cache = HashCache(self.dest, self.cache_path)
+        self._log_file = self._log_writer = None
+        # Dry run only: nothing lands in the cache, so remember what was
+        # planned to get the same names and the same duplicate decisions as a
+        # real run.
+        self._planned: set[str] = set()                         # target paths
+        self._planned_by_size: dict[int, list[str | Path]] = {}  # sha1 or path
+
+    # ------------------------------------------------------- open and close
+
+    def __enter__(self) -> "Importer":
+        self.open()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def open(self) -> None:
+        """Create the destination if needed and find out what's in there."""
+        self.dest.mkdir(parents=True, exist_ok=True)
+        if not self.no_cache:
+            self.cache = HashCache.load(self.dest, self.cache_path)
+        self.cache.reconcile(SUPPORTED_EXTENSIONS, no_progress=self.quiet,
+                             progress=self.progress)
+
+    def close(self) -> None:
+        if self._log_file is not None:
+            self._log_file.close()
+            self._log_file = self._log_writer = None
+        self.save()
+
+    def save(self) -> None:
+        """Write the hash cache, so the next run knows today's files."""
+        if not self.dry_run and not self.no_cache:
+            self.cache.save()
+
+    def _log(self, action: str, src: Path, dst: Path | str, sha1: str | None,
+             size: int, date: datetime | None = None, date_source: str = "",
+             note: str = "") -> None:
+        if self.log_path is None:
+            return
+        if self._log_writer is None:
+            self._log_file, self._log_writer = open_log_writer(self.log_path)
+        self._log_writer.writerow([
+            datetime.now().isoformat(timespec="seconds"),
+            action, str(src), str(dst), sha1 or "", size,
+            date.isoformat() if date else "", date_source, note,
+        ])
+
+    # -------------------------------------------------------------- transfer
+
+    def add(self, files: list[Path], *, copy: bool | None = None,
+            on_bytes: Callable[[int], None] | None = None,
+            on_file: Callable[[Path, str, Path | None], None] | None = None,
+            cancelled: Callable[[], bool] | None = None) -> None:
+        """Sort files into the destination.
+
+        `on_file(source, result, target)` is called after each file with
+        "new", "duplicate" or "error". Stops with `Cancelled` when cancelled()
+        returns True; everything up to then is safely in place.
+        """
+        copy = self.copy if copy is None else copy
+        dates = read_dates_batch(files, progress=self.progress)
+        for i, src in enumerate(tqdm(files, desc="Sorting media", unit="file",
+                                     disable=self.quiet)):
+            if cancelled is not None and cancelled():
+                raise Cancelled
+            if self.progress:
+                self.progress("Vorschau wird erstellt…" if self.dry_run
+                              else "Dateien werden übertragen…", i, len(files))
+            result, target = self._add_one(src, dates.get(src), copy,
+                                           on_bytes, cancelled)
+            if on_file is not None:
+                on_file(src, result, target)
+
+    def _error(self, src: Path, e: Exception) -> tuple[str, None]:
+        self.stats.errors += 1
+        self.stats.error_messages.append(f"{src.name}: {e}")
+        return "error", None
+
+    def _add_one(self, src: Path, date: tuple[datetime, str] | None, copy: bool,
+                 on_bytes: Callable[[int], None] | None,
+                 cancelled: Callable[[], bool] | None
+                 ) -> tuple[str, Path | None]:
+        try:
+            size = src.stat().st_size
+        except OSError as e:
+            log.warning("Kann %s nicht lesen: %s", src, e)
+            return self._error(src, e)
+
+        # Size prefilter: if no destination file has this exact size, the
+        # source can't be a duplicate of anything we have.
+        known_hashes = self.cache.hashes_for_size(size)
+        planned_same_size = self.dry_run and size in self._planned_by_size
+        sha1: str | None = None
+        if known_hashes or planned_same_size:
+            planned_hashes: set[str] = set()
+            try:
+                sha1 = compute_hash(src)
+                if planned_same_size:
+                    planned_hashes = {h if isinstance(h, str) else compute_hash(h)
+                                      for h in self._planned_by_size[size]}
+                    self._planned_by_size[size] = list(planned_hashes)
+            except OSError as e:
+                log.warning("Kann %s nicht lesen: %s", src, e)
+                return self._error(src, e)
+            if sha1 in known_hashes or sha1 in planned_hashes:
+                self.stats.skipped_duplicate += 1
+                self._log("skipped-duplicate", src, "", sha1, size,
+                          note="already in destination")
+                return "duplicate", None
+
+        # read_dates_batch always returns something; this is just a safety net.
+        dt, date_source = date or fallback_date(src)
+        folder = os.path.join(year_folder_name(dt.year, self.year_suffix),
+                              month_folder_name(dt.month, self.month_style))
+        target = unique_destination(self.dest / folder, src.name, self._planned)
+
+        if self.dry_run:
+            action = "would-copy" if copy else "would-move"
+            log.debug("%s: %s -> %s  [date: %s, source: %s]",
+                      action, src, target, dt.isoformat(), date_source)
+            self._planned.add(_norm(target))
+            self._planned_by_size.setdefault(size, []).append(sha1 or src)
+        else:
+            action = "copied" if copy else "moved"
+            try:
+                sha1 = safe_transfer(src, target, copy=copy, expected_hash=sha1,
+                                     on_bytes=on_bytes, cancelled=cancelled)
+            except Cancelled:
+                raise
+            except Exception as e:
+                log.error("Übertragung fehlgeschlagen für %s: %s", src, e)
+                self._log("error", src, target, sha1, size, dt, date_source, str(e))
+                return self._error(src, e)
+            # Update the cache so the new file is seen on subsequent runs.
+            try:
+                self.cache.add(str(target.relative_to(self.dest)), size,
+                               target.stat().st_mtime, sha1)
+            except (OSError, ValueError):
+                pass
+
+        self.stats.transferred += 1
+        self.stats.bytes_transferred += size
+        self.stats.per_folder[folder] += 1
+        self._log(action, src, target, sha1, size, dt, date_source)
+        return "new", target
+
+
 def run_transfer(args: argparse.Namespace,
                  progress: ProgressFn | None = None) -> Stats:
     """Do the actual work. Raises ValueError for bad input, ExiftoolMissing
@@ -700,162 +1076,25 @@ def run_transfer(args: argparse.Namespace,
         raise ValueError(f"Quellordner nicht gefunden: {src_folder}")
     if _norm(src_folder) == _norm(dst_root):
         raise ValueError("Quell- und Zielordner sind identisch.")
-    dst_root.mkdir(parents=True, exist_ok=True)
-    month_style = getattr(args, "month_style", "name") or "name"
-    quiet = args.quiet or progress is not None
 
-    # Cache setup
-    cache_path = (Path(args.cache_file).expanduser() if args.cache_file
-                  else dst_root / DEFAULT_CACHE_NAME)
-    if args.no_cache:
-        cache = HashCache(dst_root, cache_path)
-    else:
-        cache = HashCache.load(dst_root, cache_path)
-    cache.reconcile(SUPPORTED_EXTENSIONS, no_progress=args.quiet, progress=progress)
-
-    stats = Stats(dry_run=args.dry_run, copy=args.copy)
-
-    # Source scan
-    log.info("Durchsuche Quelle: %s", src_folder)
-    if progress:
-        progress("Quelle wird durchsucht…", 0, 0)
-    sources, stats.ignored = scan_source(src_folder, SUPPORTED_EXTENSIONS)
-    log.info("%d Fotos/Videos in der Quelle gefunden.", len(sources))
-    if not sources:
-        if not args.no_cache and not args.dry_run:
-            cache.save()
-        return stats
-
-    # Batch metadata read
-    log.info("Lese Aufnahmedaten mit exiftool…")
-    dates = read_dates_batch(sources, progress=progress)
-
-    # CSV log
-    log_file = log_writer = None
-    if args.log_file:
-        log_file, log_writer = open_log_writer(Path(args.log_file).expanduser())
-
-    # Dry run only: nothing lands in the cache, so remember what was planned
-    # to get the same names and the same duplicate decisions as a real run.
-    planned: set[str] = set()                        # target paths
-    planned_by_size: dict[int, list[str | Path]] = {}  # size -> sha1 or path
-    total = len(sources)
-    try:
-        for i, src in enumerate(tqdm(sources, desc="Sorting media",
-                                     unit="file", disable=quiet)):
-            if progress:
-                progress("Dateien werden übertragen…" if not args.dry_run
-                         else "Vorschau wird erstellt…", i, total)
-            try:
-                size = src.stat().st_size
-            except OSError as e:
-                log.warning("Kann %s nicht lesen: %s", src, e)
-                stats.errors += 1
-                stats.error_messages.append(f"{src.name}: {e}")
-                continue
-
-            # Size prefilter: if no destination file has this exact size, the
-            # source can't be a duplicate of anything we have.
-            potential_dupe_hashes = cache.hashes_for_size(size)
-
-            sha1: str | None = None
-            planned_same_size = args.dry_run and size in planned_by_size
-            if potential_dupe_hashes or planned_same_size:
-                planned_hashes: set[str] = set()
-                try:
-                    sha1 = compute_hash(src)
-                    if planned_same_size:
-                        planned_hashes = {h if isinstance(h, str) else compute_hash(h)
-                                          for h in planned_by_size[size]}
-                        planned_by_size[size] = list(planned_hashes)
-                except OSError as e:
-                    log.warning("Kann %s nicht lesen: %s", src, e)
-                    stats.errors += 1
-                    stats.error_messages.append(f"{src.name}: {e}")
-                    continue
-                if sha1 in potential_dupe_hashes or sha1 in planned_hashes:
-                    stats.skipped_duplicate += 1
-                    if log_writer:
-                        log_writer.writerow([
-                            datetime.now().isoformat(timespec="seconds"),
-                            "skipped-duplicate", str(src), "", sha1,
-                            size, "", "", "already in destination",
-                        ])
-                    continue
-
-            # Compute destination path.
-            dt, src_key = dates.get(src, (None, None))
-            if dt is None:
-                # Should be unreachable — read_dates_batch always returns something.
-                dt = datetime.fromtimestamp(src.stat().st_mtime)
-                src_key = "FS:mtime"
-
-            year_folder = f"{dt.year}_{args.year_suffix}"
-            month_folder = month_folder_name(dt.month, month_style)
-            target_dir = dst_root / year_folder / month_folder
-            target = unique_destination(target_dir, src.name, planned)
-            folder_label = os.path.join(year_folder, month_folder)
-
-            if args.dry_run:
-                action = "would-copy" if args.copy else "would-move"
-                log.debug("%s: %s -> %s  [date: %s, source: %s]",
-                          action, src, target, dt.isoformat(), src_key)
-                if log_writer:
-                    log_writer.writerow([
-                        datetime.now().isoformat(timespec="seconds"),
-                        action, str(src), str(target), sha1 or "",
-                        size, dt.isoformat(), src_key or "", "",
-                    ])
-                planned.add(_norm(target))
-                planned_by_size.setdefault(size, []).append(sha1 or src)
-                stats.transferred += 1
-                stats.bytes_transferred += size
-                stats.per_folder[folder_label] += 1
-                continue
-
-            try:
-                copied_sha1 = safe_transfer(
-                    src, target, copy=args.copy, expected_hash=sha1,
-                )
-            except Exception as e:
-                log.error("Übertragung fehlgeschlagen für %s: %s", src, e)
-                stats.errors += 1
-                stats.error_messages.append(f"{src.name}: {e}")
-                if log_writer:
-                    log_writer.writerow([
-                        datetime.now().isoformat(timespec="seconds"),
-                        "error", str(src), str(target), sha1 or "",
-                        size, dt.isoformat(), src_key or "", str(e),
-                    ])
-                continue
-
-            stats.transferred += 1
-            stats.bytes_transferred += size
-            stats.per_folder[folder_label] += 1
-
-            # Update cache so the new file is seen on subsequent runs.
-            try:
-                rel = str(target.relative_to(dst_root))
-                cache.add(rel, size, target.stat().st_mtime, copied_sha1)
-            except (OSError, ValueError):
-                pass
-
-            action = "copied" if args.copy else "moved"
-            if log_writer:
-                log_writer.writerow([
-                    datetime.now().isoformat(timespec="seconds"),
-                    action, str(src), str(target), copied_sha1,
-                    size, dt.isoformat(), src_key or "", "",
-                ])
+    with Importer(
+            dst_root, year_suffix=args.year_suffix,
+            month_style=getattr(args, "month_style", "name") or "name",
+            copy=args.copy, dry_run=args.dry_run, log_file=args.log_file,
+            cache_file=args.cache_file, no_cache=args.no_cache,
+            quiet=args.quiet or progress is not None, progress=progress,
+    ) as importer:
+        log.info("Durchsuche Quelle: %s", src_folder)
         if progress:
-            progress("Fertig", total, total)
-    finally:
-        if log_file is not None:
-            log_file.close()
-        if not args.dry_run and not args.no_cache:
-            cache.save()
-
-    return stats
+            progress("Quelle wird durchsucht…", 0, 0)
+        sources, importer.stats.ignored = scan_source(src_folder, SUPPORTED_EXTENSIONS)
+        log.info("%d Fotos/Videos in der Quelle gefunden.", len(sources))
+        if sources:
+            log.info("Lese Aufnahmedaten mit exiftool…")
+            importer.add(sources)
+            if progress:
+                progress("Fertig", len(sources), len(sources))
+    return importer.stats
 
 
 def transfer(args: argparse.Namespace) -> int:
@@ -901,7 +1140,8 @@ def build_parser(settings: dict | None = None) -> argparse.ArgumentParser:
                    default=st["copy"],
                    help="Copy instead of moving the files (--no-copy = move).")
     p.add_argument("--month-style", choices=MONTH_STYLES, default=st["month_style"],
-                   help="Month folders as 'March' (name) or '03_March' (number).")
+                   help="Month folders as 'March' (name), '03_March' (number) or "
+                        "'03_März' (german).")
     p.add_argument("--dry-run", action="store_true",
                    help="Print what would happen but don't touch any files.")
     p.add_argument("--log-file", default=st["log_file"] or None,
