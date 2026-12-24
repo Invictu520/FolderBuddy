@@ -18,7 +18,8 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 
-os.environ["FOLDERBUDDY_SCREENSHOTS"] = r"C:\OEM\screens"
+if os.name == "nt":
+    os.environ["FOLDERBUDDY_SCREENSHOTS"] = r"C:\OEM\screens"
 import main as fb  # noqa: E402
 import sources  # noqa: E402
 import system_windows as windows  # noqa: E402
@@ -28,8 +29,6 @@ from test_windows import memory_card  # noqa: E402
 SHARED = Path(os.environ.get("SHARED", r"\\host.lan\Data"))
 PHONE = {Path(name): (size, when, sha1) for name, (size, when, sha1) in
          json.loads((SHARED / "phone.json").read_text("utf-8")).items()}
-
-
 questions = itertools.count(1)
 
 

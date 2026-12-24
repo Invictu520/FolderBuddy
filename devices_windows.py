@@ -20,7 +20,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Generator
+from typing import BinaryIO, Callable, Generator
 
 from main import safe_name
 
@@ -35,6 +35,8 @@ _WHATSAPP = (("android", "media", "com.whatsapp", "whatsapp", "media"),
              ("whatsapp", "media"))
 # Sony: small pictures for the camera's own display, small copies of videos
 _CAMERA_JUNK = ("thmbnl", "sub")
+# ILCE-7M4, DSC-RX100M7, ZV-E10 … The phones are called XQ-BC52, SO-51B or Xperia.
+_SONY_CAMERA = re.compile(r"ilc|ilm|ilx|dsc|dslr|slt|nex|zv|hdr|fdr|pxw", re.I)
 
 
 @dataclass(frozen=True)
@@ -62,6 +64,25 @@ class Copy:
     reader: object
     out: BinaryIO
     done: int = 0
+
+
+def kind_of(number: int, maker: str, model: str, folders: Callable[[], set[str]]
+            ) -> str | None:
+    """Is this a "phone" or a "camera"? `number` is what the device says about
+    itself. Many leave that out; then its name and its folders have to tell. None if
+    there is nothing to see yet, which means a phone that is locked."""
+    if "apple" in maker.lower():
+        return "phone"                      # iPhones claim to be a camera
+    if number in (1, 4):                    # 4 is a video camera
+        return "camera"
+    if number == 3:
+        return "phone"
+    if "sony" in maker.lower() and _SONY_CAMERA.match(model):
+        return "camera"
+    names = folders()
+    if not names:
+        return None
+    return "camera" if "dcim" in names and "android" not in names else "phone"
 
 
 def connect(send, kind: str, devices=None) -> "Watcher":

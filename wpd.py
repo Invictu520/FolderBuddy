@@ -21,7 +21,7 @@ from ctypes import (POINTER, byref, c_double, c_long, c_ubyte, c_uint32, c_uint6
                     c_ushort, c_void_p, c_wchar_p)
 from datetime import datetime, timedelta
 
-from devices_windows import Entry
+from devices_windows import Entry, kind_of
 
 ole32 = ctypes.WinDLL("ole32")
 ole32.CoTaskMemFree.argtypes = [c_void_p]
@@ -59,6 +59,7 @@ FILE_NAME = key(_OBJECT, 12)            # the name with its ending
 DATES = [key(_OBJECT, 18), key(_OBJECT, 19), key(_OBJECT, 20)]  # created, modified, taken
 CATEGORY = key("8f052d93-abca-4fc5-a5ac-b01df4dbe598", 2)
 MANUFACTURER = key("26d4979a-e643-4626-9e2b-736dc0c92fdc", 7)
+MODEL = key("26d4979a-e643-4626-9e2b-736dc0c92fdc", 8)
 DEVICE_TYPE = key("26d4979a-e643-4626-9e2b-736dc0c92fdc", 15)
 WHOLE_FILE = key("e81e79be-34f0-41bf-b53f-f1a06ae87842", 0)     # WPD_RESOURCE_DEFAULT
 _CLIENT = "204d9f0c-2292-4080-9f42-40664e70f859"
@@ -255,11 +256,13 @@ class Wpd:
         found = {}
         for i in ids:
             if i not in self.kinds:
-                answer = self._kind(i)
-                if answer is None:
-                    continue                # not ready yet, ask again next time
-                self.kinds[i] = answer
-            if self.kinds[i] == kind:
+                try:
+                    answer = self._kind(i)
+                except WpdError:
+                    continue                # not ready yet
+                if answer is not None:
+                    self.kinds[i] = answer
+            if self.kinds.get(i, "phone") == kind:
                 found[i] = self._name(i)
         return found
 
@@ -275,14 +278,16 @@ class Wpd:
         return ""
 
     def _kind(self, device: str) -> str | None:
+        connection = self.open(device)
         try:
-            values = self.open(device).values("DEVICE", MANUFACTURER, DEVICE_TYPE)
-        except WpdError:
-            return None
-        # 1 is a camera, 4 a video camera. iPhones claim to be a camera.
-        if "apple" in values.text(MANUFACTURER).lower():
-            return "phone"
-        return "camera" if values.number(DEVICE_TYPE) in (1, 4) else "phone"
+            about = connection.values("DEVICE", MANUFACTURER, MODEL, DEVICE_TYPE)
+            return kind_of(about.number(DEVICE_TYPE), about.text(MANUFACTURER),
+                           about.text(MODEL),
+                           lambda: {connection.entry(i).name.lower()
+                                    for storage in connection.storages()
+                                    for i in connection.children(storage)})
+        finally:
+            connection.close()
 
     def open(self, device: str) -> "Connection":
         return Connection(device)

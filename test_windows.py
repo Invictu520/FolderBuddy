@@ -107,6 +107,23 @@ class TestWatcher(TempDirs):
             found.setdefault(album, set()).add(name)
         return found
 
+    def test_phone_or_camera(self):
+        android_, dcim = {"android", "dcim", "download"}, {"dcim", "misc"}
+        for number, maker, model, folders, answer in (
+                (3, "samsung", "SM-S931B", android_, "phone"),
+                (3, "Sony", "XQ-EC54", android_, "phone"),
+                (1, "Apple Inc.", "Apple iPhone", dcim, "phone"),
+                (1, "Canon Inc.", "Canon EOS R6", dcim, "camera"),
+                # These say nothing about themselves, as some do.
+                (0, "Sony Corporation", "ILCE-7M4", set(), "camera"),
+                (0, "Sony", "DSC-RX100M7", dcim, "camera"),
+                (0, "Google", "Pixel 9", android_, "phone"),
+                (0, "Google", "Pixel 9", set(), None),          # locked
+                (0, "NIKON", "Z 6", dcim, "camera"),
+                (2, "Amazon", "Kindle", {"documents"}, "phone")):
+            with self.subTest(model):
+                self.assertEqual(dw.kind_of(number, maker, model, lambda: folders), answer)
+
     def test_only_the_camera_at_first(self):
         android(self.phone)
         watcher = self.watch()
