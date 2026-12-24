@@ -118,6 +118,9 @@ HASH_BLOCK_SIZE = 1 << 20      # 1 MiB
 EXIFTOOL_BATCH_SIZE = 500      # files per exiftool invocation
 DEFAULT_CACHE_NAME = ".folderbuddy_cache.json"
 
+# Seconds. Drives round the time of a file: exFAT to 0.01 s, FAT32 to 2 s.
+MTIME_TOLERANCE = 2.0
+
 # Folder with the files that ship with FolderBuddy (exiftool, pictures). In the
 # packaged Mac app that is a folder inside the app.
 APP_DIR = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
@@ -436,7 +439,7 @@ class HashCache:
             entry = self.entries.get(rel)
             if (entry is None
                     or entry.size != size
-                    or abs(entry.mtime - mtime) > 1e-3):
+                    or abs(entry.mtime - mtime) > MTIME_TOLERANCE):
                 to_hash.append(rel)
 
         if not to_hash:

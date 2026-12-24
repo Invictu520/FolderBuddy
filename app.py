@@ -39,6 +39,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
@@ -242,16 +243,20 @@ class StillInUse(Exception):
 
 def eject(drive: Path) -> None:
     """Finish writing and let go of the drive, like "Auswerfen" in Finder."""
-    if not is_connected(drive):
-        return  # somebody was faster
-    try:
-        result = subprocess.run(["/usr/sbin/diskutil", "eject", str(drive)],
-                                capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired as e:
-        raise StillInUse from e
-    if result.returncode != 0:
+    for pause in (1, 2, 3, 0):
+        if not is_connected(drive):
+            return
+        try:
+            result = subprocess.run(["/usr/sbin/diskutil", "eject", str(drive)],
+                                    capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired as e:
+            raise StillInUse from e
+        if result.returncode == 0:
+            return
+        # Often it's just macOS having a look at the new files.
         log.warning("Auswerfen: %s", (result.stdout + result.stderr).strip())
-        raise StillInUse
+        time.sleep(pause)
+    raise StillInUse
 
 
 def readable(path: Path) -> str:

@@ -1082,6 +1082,24 @@ class TestWindow(WindowTests):
         self.assertEqual([b.text() for b in self.check_yellow()],
                          ["Festplatte auswerfen"])
 
+    def test_ejecting(self):
+        drive = self.pretend_drives()
+        answers = []
+
+        def diskutil(command, **_):
+            self.assertEqual(command, ["/usr/sbin/diskutil", "eject", str(drive)])
+            return subprocess.CompletedProcess(command, answers.pop(0), "", "busy")
+        with patch.object(self.app.subprocess, "run", diskutil), \
+                patch.object(self.app.time, "sleep"):
+            answers[:] = [1, 1, 0]      # macOS had a look at the photos first
+            self.app.eject(drive)
+            self.assertEqual(answers, [])
+            answers[:] = [1] * 4
+            with self.assertRaises(self.app.StillInUse):
+                self.app.eject(drive)
+            drive.rmdir()
+            self.app.eject(drive)       # it's unplugged already
+
     def test_drive_that_can_only_be_read(self):
         drive = self.pretend_drives()
         window = self.window()
@@ -1224,8 +1242,15 @@ class RealDrive:
 
     def pull(self) -> None:
         """Without ejecting it first."""
-        if os.path.ismount(self.DRIVE):
-            self._hdiutil("detach", "-force", str(self.DRIVE))
+        for _ in range(10):     # macOS may be having a look at the new files
+            if not os.path.ismount(self.DRIVE):
+                return
+            subprocess.run(["hdiutil", "detach", "-force", str(self.DRIVE)],
+                           capture_output=True, timeout=120)
+            time.sleep(.5)
+        users = subprocess.run(["lsof", "+f", "--", str(self.DRIVE)],
+                               capture_output=True, text=True, timeout=60)
+        self.fail(f"{self.DRIVE} is still in use by\n{users.stdout}")
 
     def _hdiutil(self, *args: str) -> None:
         done = subprocess.run(["hdiutil", *args], capture_output=True, text=True,
@@ -1258,24 +1283,18 @@ class TestDriveFormats(RealDrive, TempDirs):
                 source = sources.FolderSource.from_folder(folder)
                 with fb.Importer(self.dest, month_style="german", lazy=True) as importer:
                     result = sources.transfer(source, source.items(), importer)
-                print(f"\n{filesystem}: failed {result.failed}", *sorted(
-                    p.relative_to(self.dest).as_posix() for p in self.dest.rglob("*")
-                    if p.is_file()), sep="\n    ", flush=True)
                 self.assertEqual((result.total, result.failed), (len(names), []))
+                before = self.tree()
                 self.pull()
                 self.plug_in()
-                read, real = [], fb.compute_hash
-                with fb.Importer(self.dest, lazy=True) as importer:
-                    there = {unicodedata.normalize("NFC", os.path.basename(rel)): entry
-                             for rel, entry in importer.cache.entries.items()}
-                    for item in source.items():
-                        print("   ", item.name, "mtime off by", there[item.name].mtime
-                              - item.mtime if item.name in there else ascii(list(there)))
-                    with patch.object(fb, "compute_hash",
-                                      lambda p, read=read, real=real:
-                                      read.append(p.name) or real(p)):
-                        self.assertEqual(sources.check(source, importer).new, [])
-                print("    read again:", read, flush=True)
+                self.assertEqual(self.tree(), before)
+                # Everything is known. On FAT32 it can take a second look for
+                # that: after pulling the drive, the dates of the files are gone.
+                unread = None if "FAT32" in filesystem else AssertionError
+                with patch.object(fb, "compute_hash", side_effect=unread,
+                                  wraps=fb.compute_hash), \
+                        fb.Importer(self.dest, lazy=True) as importer:
+                    self.assertEqual(sources.check(source, importer).new, [])
 
 
 @unittest.skipUnless(sys.platform == "darwin", "needs a Mac")
