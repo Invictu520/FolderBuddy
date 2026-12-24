@@ -1095,21 +1095,36 @@ class TestWindow(WindowTests):
 
     @unittest.skipUnless(sys.platform == "darwin", "needs a Mac")
     def test_settings_in_the_menu_bar(self):
-        from AppKit import NSApp
-        window = self.window()
-        self.run_window(lambda: False, .5)
-        bar = NSApp.mainMenu()
-        found = {}
-        for i in range(bar.numberOfItems()):
-            menu = bar.itemAtIndex_(i).submenu()
-            for k in range(menu.numberOfItems() if menu else 0):
-                item = menu.itemAtIndex_(k)
-                if not item.isHidden() and item.title():
-                    found[str(item.title())] = (menu, k)
-        print("menu bar:", list(found), flush=True)
-        menu, k = next(found[t] for t in found if t.startswith("Einstellungen"))
-        menu.performActionForItemAtIndex_(k)
-        self.wait_for(lambda: window.screen_name == "SettingsScreen")
+        """In a process of its own. macOS has just one item for the settings of
+        an app, and here it may belong to the window of an earlier test."""
+        code = """if True:
+            import app
+            from AppKit import NSApp
+            from PySide6.QtCore import QTimer
+            qt = app.create_app()
+            window = app.Window()
+            window.show()
+
+            def click():
+                bar = NSApp.mainMenu()
+                for i in range(bar.numberOfItems()):
+                    menu = bar.itemAtIndex_(i).submenu()
+                    for k in range(menu.numberOfItems() if menu else 0):
+                        title = str(menu.itemAtIndex_(k).title())
+                        if title.startswith("Einstellungen"):
+                            print(window.screen_name, "->", title, end=" -> ")
+                            menu.performActionForItemAtIndex_(k)
+            QTimer.singleShot(1500, click)
+            QTimer.singleShot(4000, qt.quit)
+            qt.exec()
+            print(window.screen_name)
+            window.close()
+        """
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                              text=True, timeout=80, cwd=fb.APP_DIR)
+        print("menu bar:", done.stdout.strip(), flush=True)
+        self.assertEqual(done.stdout.split(), ["StartScreen", "->", "Einstellungen...",
+                                               "->", "SettingsScreen"], done.stderr)
 
     def test_external_drive(self):
         drive = self.pretend_drives()
