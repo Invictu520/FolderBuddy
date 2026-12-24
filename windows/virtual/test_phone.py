@@ -7,10 +7,10 @@ ask("plug phone") lets hand.py on the other side put the phone on the cable.
 
 import contextlib
 import hashlib
-import itertools
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -29,20 +29,23 @@ from test_windows import memory_card  # noqa: E402
 SHARED = Path(os.environ.get("SHARED", r"\\host.lan\Data"))
 PHONE = {Path(name): (size, when, sha1) for name, (size, when, sha1) in
          json.loads((SHARED / "phone.json").read_text("utf-8")).items()}
-questions = itertools.count(1)
 
 
 def ask(what: str) -> str:
     """Let the hand do something, and wait until it's done."""
-    number = next(questions)
-    (SHARED / f"ask-{number}.txt").write_text(what + ".")   # the dot: that's all
-    answer = SHARED / f"answer-{number}.txt"
-    end = time.monotonic() + 60
-    while not answer.exists():
-        assert time.monotonic() < end, "no answer"
-        time.sleep(.1)
-    time.sleep(.1)
-    return answer.read_text()
+    host, port = (SHARED / "hand.txt").read_text().split()
+    for attempt in range(30):
+        try:
+            hand = socket.create_connection((host, int(port)), timeout=60)
+            break
+        except OSError:                 # it's still busy with something else
+            if attempt == 29:
+                raise
+            time.sleep(1)
+    with hand:
+        hand.sendall(what.encode())
+        hand.shutdown(socket.SHUT_WR)
+        return hand.makefile("r").read()
 
 
 def powershell(command: str) -> str:
@@ -127,9 +130,9 @@ class TestPhone(RealThings):
         self.wait_until("neue Fotos und 1 Video", 400)      # Windows gets to know it
         print(f"list after {time.monotonic() - start:.1f} s, "
               f"called {window.phone.name!r}", flush=True)
-        self.assertIn("62 neue Fotos und 1 Video", self.where())
+        self.assertIn("61 neue Fotos und 1 Video", self.where())
         albums = [box.property("album") for box in window.message.albums.boxes]
-        self.assertEqual(albums, ["Kamera", "Downloads", "Groß", "Screenshots", "WhatsApp"])
+        self.assertEqual(albums, ["Kamera", "Downloads", "Gross", "Screenshots", "WhatsApp"])
         self.shot("P1 Gefunden")
         self.press_yellow("Jetzt übertragen")
         self.wait_until("Fertig!")
@@ -150,7 +153,7 @@ class TestPhone(RealThings):
         self.wait_until("Schließ dein Handy an")
 
     def test_cable_pulled(self):
-        self.app.save_choices(albums={"Kamera": False, "Groß": True})
+        self.app.save_choices(albums={"Kamera": False, "Gross": True})
         ask("plug phone")
         window = self.window()
         self.wait_for(lambda: window.start.phone.note == "Ist angeschlossen", 120)
@@ -168,7 +171,7 @@ class TestPhone(RealThings):
             self.wait_until("hast du schon auf dem PC")
             self.press_yellow("Jetzt übertragen")
         self.wait_until("Fertig!")
-        self.check(self.album("Pictures", "Groß"))
+        self.check(self.album("Pictures", "Gross"))
 
 
 class TestCardAndDrive(RealThings):

@@ -4,8 +4,9 @@ shows what is going on in the virtual Windows.
     python3 windows/virtual/hand.py FOLDER install     until Windows is ready
     python3 windows/virtual/hand.py FOLDER test        until the tests are done
 
-test_phone.py writes for example "plug phone." to ask-1.txt in the shared folder, and
-waits for answer-1.txt.
+test_phone.py calls and says for example "plug phone". The address is in hand.txt in
+the shared folder. (Asking by files there doesn't work: Windows remembers which ones
+there were, and doesn't look again for minutes.)
 """
 
 import socket
@@ -19,8 +20,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from show_pictures import show  # noqa: E402
 
-WORK, TASK = Path(sys.argv[1]), sys.argv[2]
-MINUTES = {"install": 60, "test": 40}[TASK]
+WORK = Path(sys.argv[1])
 SHARED, MONITOR = WORK / "shared", WORK / "images" / "monitor.sock"
 PLUG = {
     "phone": ["device_add usb-mtp,id=phone,rootdir=/phone,desc=Pixel,bus=cables.0"],
@@ -73,8 +73,13 @@ def picture(name: str) -> None:
         print("no picture:", e, flush=True)
 
 
-def read(path: Path) -> list[str]:
-    return path.read_text("utf-8", "replace").splitlines() if path.exists() else []
+def do(what: str) -> str:
+    verb, _, thing = what.partition(" ")
+    if verb == "picture":
+        picture(thing)
+        return "ok"
+    commands = PLUG[thing] if verb == "plug" else [UNPLUG[thing]]
+    return " | ".join(qemu(command) for command in commands)
 
 
 def show_new(path: Path, shown: dict) -> None:
@@ -95,42 +100,49 @@ def container() -> str:
     return f"{state}: {(said.stdout + said.stderr).strip()}"
 
 
-def main() -> int:
-    start, shown, last_look, number = time.time(), {}, time.time(), 1
-    while time.time() - start < 60 * MINUTES:
-        time.sleep(.2)
-        now = f"[{time.time() - start:.0f} s]"
-        show_new(SHARED / ("progress.txt" if TASK == "install" else "test.log"), shown)
-        if TASK == "install":
-            if any("Python is ready" in line for line in read(SHARED / "progress.txt")):
-                return 0
-            if time.time() - last_look > 120:
-                last_look = time.time()
-                about = container()
-                print(now, about, flush=True)
-                if not about.startswith("running"):
-                    return 1
-                if MONITOR.exists():
-                    picture(f"installing-{int(time.time() - start)}")
-            continue
-        question = " ".join(read(SHARED / f"ask-{number}.txt"))
-        if question.endswith("."):
-            what, _, thing = question[:-1].partition(" ")
-            if what == "picture":
-                picture(thing)
-                answers = ["ok"]
-            else:
-                answers = [qemu(c) for c in
-                           (PLUG[thing] if what == "plug" else [UNPLUG[thing]])]
-            print(f"{now} {what} {thing}: {answers}", flush=True)
-            answer = SHARED / f"answer-{number}.tmp"
-            answer.write_text(" | ".join(answers))
-            answer.rename(answer.with_suffix(".txt"))
-            number += 1
-        if (SHARED / "finished.txt").exists():
-            time.sleep(1)
+def install() -> int:
+    """Wait until Windows and Python are there."""
+    start, shown, last_look = time.time(), {}, time.time()
+    while time.time() - start < 60 * 60:
+        time.sleep(1)
+        progress = SHARED / "progress.txt"
+        show_new(progress, shown)
+        if progress.exists() and b"Python is ready" in progress.read_bytes():
+            return 0
+        if time.time() - last_look > 120:
+            last_look = time.time()
+            about, seconds = container(), int(time.time() - start)
+            print(f"[{seconds} s] {about}", flush=True)
+            if not about.startswith("running"):
+                return 1
+            if MONITOR.exists():
+                picture(f"installing-{seconds}")
+    print("This takes too long.")
+    return 1
+
+
+def test() -> int:
+    """Do what the tests ask for, until they are done."""
+    start, shown = time.time(), {}
+    host, port = (SHARED / "hand.txt").read_text().split()
+    with socket.create_server((host, int(port))) as door:
+        door.settimeout(.2)
+        while time.time() - start < 40 * 60:
             show_new(SHARED / "test.log", shown)
-            return int((SHARED / "finished.txt").read_text().strip() or 1)
+            try:
+                caller, _ = door.accept()
+            except TimeoutError:
+                if (SHARED / "finished.txt").exists():
+                    time.sleep(1)
+                    show_new(SHARED / "test.log", shown)
+                    return int((SHARED / "finished.txt").read_text().strip() or 1)
+                continue
+            with caller:
+                caller.settimeout(20)
+                what = caller.makefile("r").read()
+                answer = do(what)
+                caller.sendall(answer.encode())
+            print(f"[{time.time() - start:.1f} s] {what}: {answer!r}", flush=True)
     picture("too-late")
     print(container())
     print("This takes too long.")
@@ -138,4 +150,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit({"install": install, "test": test}[sys.argv[2]]())

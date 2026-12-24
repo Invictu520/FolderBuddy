@@ -36,6 +36,10 @@ echo "== The phone"
 QT_QPA_PLATFORM=offscreen python3 $here/make_phone.py "$work/phone" "$work/shared/phone.json"
 truncate -s 8G "$work/images/card.img" "$work/images/disk.img"
 
+# Where hand.py can be reached from the virtual machine
+gateway=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+echo "$gateway 7300" > "$work/shared/hand.txt"
+
 echo "== Windows"
 # "cables" is the USB controller that everything gets plugged into.
 docker run -d --name windows --device=/dev/kvm --device=/dev/net/tun \

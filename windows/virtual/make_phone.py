@@ -2,7 +2,8 @@
 
     python3 windows/virtual/make_phone.py FOLDER LIST.json
 
-The list says what every file has to be like when it has arrived.
+The list says what every file has to be like when it has arrived. All names are plain
+ASCII, because QEMU can't pass on others.
 """
 
 import hashlib
@@ -33,7 +34,6 @@ for i in range(60):
 make(phone / "DCIM" / "Camera" / "VID_20261224_180000.mp4",
      movie(datetime(2026, 12, 24, 17, tzinfo=timezone.utc)) + os.urandom(30_000_000),
      datetime(2026, 12, 24, 18, 0, 30))
-make(phone / "DCIM" / "Camera" / "Übung ä€.jpg", photo(start, 70), start)
 make(phone / "DCIM" / "Camera" / ".trashed-1700000000-IMG.jpg", b"thrown away", start)
 make(phone / "DCIM" / "Camera" / "Burst" / "00001.jpg", photo(start, 71), start)
 make(phone / "DCIM" / ".thumbnails" / "1.jpg", b"tiny", start)
@@ -48,7 +48,7 @@ make(phone / "Download" / "Rechnung.pdf", b"%PDF", start)
 make(phone / "Music" / "Cover.jpg", b"cover", start)
 for i in range(40):     # these take a while, for pulling the cable
     when = datetime(2026, 9, 1, 12) + timedelta(hours=9 * i)
-    make(phone / "Pictures" / "Groß" / f"IMG_{i:03}.jpg",
+    make(phone / "Pictures" / "Gross" / f"IMG_{i:03}.jpg",
          jpeg(when.strftime("%Y:%m:%d %H:%M:%S"), os.urandom(12_000_000 + i)), when)
 
 listing.write_text(json.dumps({
