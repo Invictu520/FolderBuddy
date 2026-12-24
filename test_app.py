@@ -38,6 +38,18 @@ def make(path: Path, content: bytes, when: datetime | None = None) -> Path:
     return path
 
 
+def move(folder: Path, to: Path) -> Path:
+    """Rename a folder. Windows refuses that while the app is looking into it."""
+    end = time.monotonic() + 10
+    while True:
+        try:
+            return folder.rename(to)
+        except PermissionError:
+            if time.monotonic() > end:
+                raise
+            time.sleep(.01)
+
+
 def tiff(date: str) -> bytes:
     """The smallest EXIF block that carries DateTimeOriginal."""
     text = date.encode("ascii") + b"\0"
@@ -315,7 +327,7 @@ class TestSources(TempDirs):
             def pull(progress, seen=seen):
                 if progress.files > 13 and self.dest.exists():
                     seen.append(progress.files)
-                    self.dest.rename(self.root / f"pulled {source.title}")
+                    move(self.dest, self.root / f"pulled {source.title}")
             importer = self.importer()
             with self.assertRaises(sources.DestinationGone):
                 sources.transfer(source, source.items(), importer,
@@ -1219,7 +1231,7 @@ class TestWindow(WindowTests):
             self.press_yellow("Festplatte auswerfen")
             self.wait_until("„Backup“ wird noch benutzt")
             self.shot("18 Noch benutzt")
-        with patch.object(self.app, "eject", lambda d: d.rename(unplugged)):
+        with patch.object(self.app, "eject", lambda d: move(d, unplugged)):
             self.press_yellow("Noch einmal versuchen")
             self.wait_until("Festplatte jetzt abziehen")
         self.shot("19 Abziehen")
@@ -1229,7 +1241,7 @@ class TestWindow(WindowTests):
         window.start.phone.click()
         self.assertIn("Die Festplatte „Backup“ fehlt", self.where())
         self.shot("11 Festplatte fehlt")
-        unplugged.rename(drive)     # nobody has to press anything
+        move(unplugged, drive)     # nobody has to press anything
         self.wait_until("Alles schon auf „Backup“")
         self.assertEqual([b.text() for b in self.check_yellow()],
                          ["Festplatte auswerfen"])
@@ -1243,13 +1255,13 @@ class TestWindow(WindowTests):
         window.use_paths([self.root / "in"])
         self.wait_until("2 neue Fotos")
         unplugged = drive.with_name(".unplugged")
-        with patch.object(self.app.os, "sync", lambda: drive.rename(unplugged),
+        with patch.object(self.app.os, "sync", lambda: move(drive, unplugged),
                           create=True), \
                 patch.object(fb, "_wait_until_written") as wait:
             self.press_yellow("Jetzt übertragen")
             self.wait_until("Die Festplatte „Backup“ fehlt")
         self.assertEqual(wait.call_count, 2)
-        unplugged.rename(drive)
+        move(unplugged, drive)
         self.wait_until("Alles schon auf „Backup“")
 
     def test_drive_pulled_just_before_the_first_photo(self):
@@ -1261,7 +1273,7 @@ class TestWindow(WindowTests):
         self.wait_until("2 neue Fotos")
 
         def disk_usage(_path):
-            drive.rename(drive.with_name(".unplugged"))
+            move(drive, drive.with_name(".unplugged"))
             raise FileNotFoundError
         with patch.object(sources.shutil, "disk_usage", disk_usage):
             self.press_yellow("Jetzt übertragen")
@@ -1309,10 +1321,10 @@ class TestWindow(WindowTests):
         self.wait_until("30 neue Fotos")
         self.press_yellow("Jetzt übertragen")
         self.wait_until("Foto 15 von 30")
-        unplugged = drive.rename(drive.with_name(".unplugged"))
+        unplugged = move(drive, drive.with_name(".unplugged"))
         self.wait_until("Die Festplatte „Backup“ fehlt")
         self.assertFalse(drive.exists())    # nothing may land on the Mac instead
-        unplugged.rename(drive)
+        move(unplugged, drive)
         text = self.wait_until("neue Fotos")
         self.assertIn("hast du schon auf „Backup“", text)
         self.press_yellow("Jetzt übertragen")
@@ -1327,17 +1339,17 @@ class TestWindow(WindowTests):
         self.press_yellow("Jetzt übertragen")
         self.wait_until("3 Fotos sind jetzt auf dem Mac.")
         # Renamed: just go on with it.
-        new = self.dest.rename(self.dest.with_name("Meine 100 % Fotos"))
+        new = move(self.dest, self.dest.with_name("Meine 100 % Fotos"))
         window.show_device("phone")
         self.wait_until("Alles schon auf dem Mac")
         self.assertEqual(self.app.load_settings()["dest"], str(new))
         self.assertFalse(self.dest.exists())
         # Put somewhere else: ask, instead of copying everything again.
-        elsewhere = new.rename(self.home / "Meine 100 % Fotos")
+        elsewhere = move(new, self.home / "Meine 100 % Fotos")
         window.show_device("phone")
         self.wait_until("Der Ordner „Meine 100 % Fotos“ ist weg")
         self.shot("15 Ordner weg")
-        elsewhere.rename(new)
+        move(elsewhere, new)
         self.press_yellow("Noch einmal versuchen")
         self.wait_until("Alles schon auf dem Mac")
         shutil.rmtree(new)

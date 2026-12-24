@@ -27,7 +27,8 @@ import devices  # noqa: E402
 import devices_windows as dw  # noqa: E402
 import main as fb  # noqa: E402
 import sources  # noqa: E402
-from test_app import PySide6, TempDirs, WindowTests, jpeg, make, movie, tiff  # noqa: E402
+from test_app import (PySide6, TempDirs, WindowTests, jpeg, make, move, movie,  # noqa: E402
+                      tiff)
 
 WHEN = datetime(2026, 12, 20, 10, 0)
 ON_WINDOWS = os.name == "nt"
@@ -230,9 +231,9 @@ class TestWatcher(TempDirs):
         files = {row[1]: row for row in self.wait_for(watcher, "ready")["files"]}
         watcher.save(files["big.jpg"][0], str(self.root))
         self.wait_for(watcher, "bytes")
-        away = self.phone.rename(self.root / "away")
+        away = move(self.phone, self.root / "away")
         self.wait_for(watcher, "gone")
-        away.rename(self.phone)             # plugged in again: everything by itself
+        move(away, self.phone)             # plugged in again: everything by itself
         ready = self.wait_for(watcher, "ready")
         self.assertEqual({row[1]: row[0] for row in ready["files"]},
                          {name: row[0] for name, row in files.items()})
@@ -244,7 +245,7 @@ class TestWatcher(TempDirs):
         with patch.object(dw.FolderDevice, "entry", side_effect=OSError("pulled")):
             while not self.sent or self.sent[-1]["type"] != "reading":
                 watcher.wait(0)
-            self.phone.rename(self.root / "away")
+            move(self.phone, self.root / "away")
             self.wait_for(watcher, "gone")
 
     def test_photo_deleted_while_reading_the_list(self):
@@ -321,7 +322,7 @@ class TestCards(TempDirs):
 
         def pull(progress):
             if progress.files == 12 and self.card.exists():
-                self.card.rename(self.root / "away")
+                move(self.card, self.root / "away")
         result = sources.transfer(source, source.items(), importer, pull)
         self.assertEqual(result.ended, "unplugged")
         self.assertEqual(len(self.tree()), 12)
@@ -433,13 +434,13 @@ class TestWindowsLook(WindowTests):
         self.wait_until("30 neue Fotos")
         self.press_yellow("Jetzt übertragen")
         self.wait_until("Foto 6 von 30")
-        away = self.phone.rename(self.root / "away")
+        away = move(self.phone, self.root / "away")
         text = self.wait_until("Das Handy ist nicht mehr verbunden")
         self.assertIn("schon sicher auf dem PC", text)
         self.shot("W5 Kabel weg")
         self.press_yellow("Weiter übertragen")
         self.wait_until("Schließ dein Handy an")
-        away.rename(self.phone)
+        move(away, self.phone)
         self.wait_until("hast du schon auf dem PC, die werden übersprungen.")
         self.press_yellow("Jetzt übertragen")
         self.wait_until("Fertig!")
@@ -453,12 +454,12 @@ class TestWindowsLook(WindowTests):
         away = self.root / "away"
         memory_card(away)
         self.photos(away / "DCIM" / "101MSDCF", 8)
-        away.rename(self.card)              # plugging it in is enough
+        move(away, self.card)              # plugging it in is enough
         self.wait_until("12 neue Fotos und 1 Video")
         self.shot("W7 Karte gefunden")
-        self.card.rename(away)              # taken out before pressing the button
+        move(self.card, away)              # taken out before pressing the button
         self.wait_until("Karte oder Kamera anschließen")
-        away.rename(self.card)
+        move(away, self.card)
         self.wait_until("12 neue Fotos und 1 Video")
         # "Verschieben" is for folders, never for the card of a camera.
         window.settings["copy"] = False
@@ -487,12 +488,12 @@ class TestWindowsLook(WindowTests):
         with patch.object(fb, "safe_transfer", slow):
             self.press_yellow("Jetzt übertragen")
             self.wait_until("Foto 9 von 40")
-            away = self.card.rename(self.root / "away")
+            away = move(self.card, self.root / "away")
             text = self.wait_until("Die Speicherkarte fehlt")
         self.assertIn("Steck die Karte wieder ein", text)
         self.press_yellow("Weiter übertragen")
         self.wait_until("Karte oder Kamera anschließen")
-        away.rename(self.card)
+        move(away, self.card)
         self.wait_until("die werden übersprungen")
 
     def test_camera_on_the_cable(self):
