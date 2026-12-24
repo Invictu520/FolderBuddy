@@ -69,6 +69,7 @@ except ImportError:  # progress bars are a nice-to-have, not a requirement
 SUPPORTED_EXTENSIONS = {
     # images
     ".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".gif", ".heic", ".heif",
+    ".webp", ".avif", ".jxl",
     # video
     ".mp4", ".mov", ".avi", ".mkv", ".hevc", ".webm", ".3gp", ".wmv", ".m4v",
     ".mts", ".m2ts",
@@ -157,7 +158,7 @@ def load_settings(path: Path | None = None) -> dict:
     """Read folderbuddy.ini; missing keys fall back to DEFAULT_SETTINGS."""
     path = path or CONFIG_PATH
     settings = dict(DEFAULT_SETTINGS)
-    cp = configparser.ConfigParser()
+    cp = configparser.ConfigParser(interpolation=None)
     try:
         cp.read(path, encoding="utf-8")
     except (configparser.Error, OSError) as e:
@@ -183,7 +184,7 @@ def load_settings(path: Path | None = None) -> dict:
 
 def save_settings(settings: dict, path: Path | None = None) -> None:
     path = path or CONFIG_PATH
-    cp = configparser.ConfigParser()
+    cp = configparser.ConfigParser(interpolation=None)
     cp[CONFIG_SECTION] = {
         k: ("yes" if v is True else "no" if v is False else str(v or ""))
         for k, v in settings.items() if k in DEFAULT_SETTINGS
@@ -271,17 +272,22 @@ def open_folder(path: Path) -> None:
         log.warning("Ordner konnte nicht geöffnet werden: %s", e)
 
 
+# Things that look like a file in Finder but are folders: Apple's photo
+# libraries (they belong to the Photos app), programs (full of icons), and
+# downloads that Safari hasn't finished yet.
+SKIPPED_FOLDERS = (".photoslibrary", ".app", ".download")
+
+
 def walk_files(root: Path) -> Iterator[Path]:
     """All files below root, without the junk nobody wants sorted.
 
-    Skips hidden files (macOS leaves a "._IMG_1.JPG" next to every photo on
-    USB drives, which looks like a photo but isn't one) and Apple's photo
-    libraries, which look like a folder but belong to the Photos app.
+    Skips SKIPPED_FOLDERS and hidden files: macOS leaves a "._IMG_1.JPG" next
+    to every photo on USB drives, which looks like a photo but isn't one.
     """
     for folder, subfolders, names in os.walk(root):
         subfolders[:] = [d for d in subfolders
                          if not d.startswith(".") and d != "__MACOSX"
-                         and not d.lower().endswith(".photoslibrary")]
+                         and not d.lower().endswith(SKIPPED_FOLDERS)]
         for name in names:
             if name.startswith("."):
                 continue
@@ -513,8 +519,8 @@ def fallback_date(path: Path) -> tuple[datetime, str]:
 
 # The command line and gui.py insist on exiftool and explain how to get it. The
 # Mac app can't expect that from its users: it sets this to True and carries on
-# with simple_date() should a future macOS no longer bring the Perl that runs
-# exiftool.
+# with simple_date() whenever exiftool doesn't deliver, for example should a
+# future macOS no longer bring the Perl that runs it.
 DATES_WITHOUT_EXIFTOOL = False
 
 
@@ -653,15 +659,16 @@ def read_dates_batch(paths: list[Path], progress: ProgressFn | None = None
                     text=True, encoding="utf-8", errors="replace",
                     # No black console window flashing up behind the GUI.
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    # One damaged file must not hold up everything for ever.
+                    timeout=(60 + 2 * len(chunk) if DATES_WITHOUT_EXIFTOOL
+                             else None),
                 )
-            except FileNotFoundError:
+            except (OSError, subprocess.TimeoutExpired) as e:
                 if not DATES_WITHOUT_EXIFTOOL:
-                    raise ExiftoolMissing()
-                log.warning("exiftool ist nicht verfügbar, lese die Daten selbst")
-                for path in chunk:
-                    dt = simple_date(path)
-                    if dt is not None:
-                        result[path] = (dt, "simple")
+                    if isinstance(e, FileNotFoundError):
+                        raise ExiftoolMissing()
+                    raise
+                log.warning("exiftool läuft nicht (%s), lese die Daten selbst", e)
                 continue
 
             if r.returncode != 0:
@@ -695,7 +702,8 @@ def read_dates_batch(paths: list[Path], progress: ProgressFn | None = None
 
     for p in paths:
         if p not in result:
-            result[p] = fallback_date(p)
+            dt = simple_date(p) if DATES_WITHOUT_EXIFTOOL else None
+            result[p] = (dt, "simple") if dt is not None else fallback_date(p)
 
     return result
 
@@ -945,22 +953,30 @@ class Importer:
         self.save()
 
     def save(self) -> None:
-        """Write the hash cache, so the next run knows today's files."""
+        """Write the hash cache, so the next run knows today's files. Without
+        it the next run takes longer, but nothing goes wrong."""
         if not self.dry_run and not self.no_cache:
-            self.cache.save()
+            try:
+                self.cache.save()
+            except OSError as e:
+                log.warning("Cache nicht gespeichert: %s", e)
 
     def _log(self, action: str, src: Path, dst: Path | str, sha1: str | None,
              size: int, date: datetime | None = None, date_source: str = "",
              note: str = "") -> None:
         if self.log_path is None:
             return
-        if self._log_writer is None:
-            self._log_file, self._log_writer = open_log_writer(self.log_path)
-        self._log_writer.writerow([
-            datetime.now().isoformat(timespec="seconds"),
-            action, str(src), str(dst), sha1 or "", size,
-            date.isoformat() if date else "", date_source, note,
-        ])
+        try:
+            if self._log_writer is None:
+                self._log_file, self._log_writer = open_log_writer(self.log_path)
+            self._log_writer.writerow([
+                datetime.now().isoformat(timespec="seconds"),
+                action, str(src), str(dst), sha1 or "", size,
+                date.isoformat() if date else "", date_source, note,
+            ])
+        except OSError as e:  # e.g. open in Excel; the photos matter more
+            log.warning("Protokoll %s nicht beschreibbar: %s", self.log_path, e)
+            self.log_path = None
 
     # -------------------------------------------------------------- transfer
 

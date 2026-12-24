@@ -51,8 +51,12 @@ class DestinationGone(Exception):
     """The destination drive isn't there (any more)."""
 
 
+class DestinationMoved(Exception):
+    """The folder with all the photos has been in use but isn't there now."""
+
+
 class BadSource(Exception):
-    """The ZIP file is damaged or protected. The text is meant for the user."""
+    """Nothing we can use, e.g. a damaged ZIP file. The text is for the user."""
 
 
 def is_media(name: str) -> bool:
@@ -63,6 +67,14 @@ def is_media(name: str) -> bool:
 
 def is_video(name: str) -> bool:
     return os.path.splitext(name)[1].lower() in VIDEO_EXTENSIONS
+
+
+def is_too_much(folder: Path) -> bool:
+    """The home folder or the whole disk: they are full of icons and other
+    pictures that nobody wants among their photos."""
+    folder, home = folder.resolve(), Path.home().resolve()
+    return (folder == home or folder in home.parents or folder == home / "Library"
+            or str(folder) in ("/Applications", "/Library", "/System", "/Volumes"))
 
 
 # ---------------------------------------------------------------------------
@@ -89,10 +101,27 @@ class FolderSource:
         self.keep_originals = keep_originals
 
     @classmethod
-    def from_folder(cls, folder: Path, limit: int | None = None, **kwargs
+    def from_folder(cls, folder: Path, limit: int | None = None,
+                    cancelled: Callable[[], bool] | None = None, **kwargs
                     ) -> "FolderSource":
-        files = (p for p in fb.walk_files(folder) if is_media(p.name))
-        return cls(list(islice(files, limit)), folder.name, **kwargs)
+        if folder.suffix.lower() == ".photoslibrary":
+            raise BadSource("Das ist die Mediathek der App „Fotos“. Was darin ist, "
+                            "hast du schon auf dem Mac.")
+        if folder.suffix.lower() in fb.SKIPPED_FOLDERS:
+            raise BadSource("Das ist kein Ordner mit Fotos.")
+        if is_too_much(folder):
+            raise BadSource("In diesem Ordner liegt fast alles, was auf dem Computer "
+                            "ist. Such dir einen aus, in dem nur Fotos liegen.")
+        # os.walk() would keep quiet about a folder that we may not open.
+        next(folder.iterdir(), None)
+
+        def photos():
+            for path in fb.walk_files(folder):
+                if cancelled is not None and cancelled():
+                    raise fb.Cancelled
+                if is_media(path.name):
+                    yield path
+        return cls(list(islice(photos(), limit)), folder.name, **kwargs)
 
     def items(self) -> list[Item]:
         result = []
@@ -102,7 +131,8 @@ class FolderSource:
             except OSError as e:
                 log.warning("Kann %s nicht lesen: %s", path, e)
                 continue
-            result.append(Item(path.name, stat.st_size, path, stat.st_mtime))
+            if stat.st_size:  # Firefox puts an empty file there while it loads
+                result.append(Item(path.name, stat.st_size, path, stat.st_mtime))
         return result
 
 
@@ -121,7 +151,8 @@ class ZipSource:
                 return [Item(os.path.basename(info.filename), info.file_size, info,
                              self._mtime(info))
                         for info in archive.infolist()
-                        if not info.is_dir() and is_media(info.filename)
+                        if not info.is_dir() and info.file_size
+                        and is_media(info.filename)
                         and not info.filename.startswith("__MACOSX/")]
         except (zipfile.BadZipFile, OSError, NotImplementedError) as e:
             log.warning("ZIP-Datei %s nicht lesbar: %s", self.path, e)
@@ -173,6 +204,15 @@ class PhoneSource:
     def items(self) -> list[Item]:
         return [Item(f.name, f.size, f, f.when, f.when)
                 for f in self.phone.files if is_media(f.name)]
+
+    def unknown(self) -> list[str]:
+        """Files that stay on the phone because we don't know their type.
+
+        Without the .AAE files: they only say how a photo was edited, and the
+        edited photo itself is on the phone as well.
+        """
+        return [f.name for f in self.phone.files if not is_media(f.name)
+                and not f.name.lower().endswith((".aae", ".plist", ".xmp"))]
 
     def fetch(self, item: Item, folder: Path,
               on_bytes: Callable[[int], None] | None = None,
@@ -495,6 +535,21 @@ class Download:
     when: datetime
 
 
+def download_running(folder: Path) -> bool:
+    """Is a browser still loading something? What an aborted download left
+    behind some time ago doesn't count."""
+    for entry in folder.iterdir():
+        if entry.suffix.lower() not in (".download", ".crdownload", ".part"):
+            continue
+        try:
+            parts = [entry, *(entry.iterdir() if entry.is_dir() else ())]
+            if time.time() - max(p.stat().st_mtime for p in parts) < 120:
+                return True
+        except OSError:  # finished this very moment
+            continue
+    return False
+
+
 def find_downloads(folder: Path, importer: fb.Importer,
                    cancelled: Callable[[], bool] | None = None) -> list[Download]:
     """Folders, ZIP files and loose photos in Downloads, newest first."""
@@ -507,15 +562,16 @@ def find_downloads(folder: Path, importer: fb.Importer,
             stat = entry.stat()
             when = max(stat.st_mtime, getattr(stat, "st_birthtime", 0))
             if entry.is_dir():
-                if entry.suffix.lower() in (".app", ".photoslibrary"):
+                if entry.suffix.lower() in fb.SKIPPED_FOLDERS:
                     continue
-                found.append((entry.name, FolderSource.from_folder(entry, 20_000), when))
+                found.append((entry.name, FolderSource.from_folder(
+                    entry, 20_000, cancelled), when))
             elif entry.suffix.lower() == ".zip":
                 found.append((entry.stem, ZipSource(entry), when))
             elif is_media(entry.name):
                 loose.append((when, entry))
-        except OSError as e:
-            log.warning("Kann %s nicht lesen: %s", entry, e)
+        except (OSError, BadSource) as e:
+            log.warning("Lasse %s aus: %s", entry, e)
     if loose:
         found.append(("Einzelne Fotos", FolderSource([p for _, p in loose],
                                                      "Einzelne Fotos"),

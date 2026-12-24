@@ -25,7 +25,8 @@ For people who want their photos on the Mac and nothing else. Two choices (iPhon
 
 - **iPhone on the cable**, no detour through a folder. Only new photos are copied, nothing on the phone is ever changed.
 - **Downloads from the cloud:** finds folders, ZIP files and loose photos in *Downloads* by itself and shows what's new. Any other folder can be picked or dropped into the window.
-- Sorts into `Bilder/Fotos/2026/12_Dezember` unless set otherwise under *Einstellungen*.
+- Sorts into `Bilder/Fotos/2026/12_Dezember` unless set otherwise in the menu bar under *FolderBuddy → Einstellungen …*.
+- **Hard to get wrong:** the second half of a double click doesn't press anything on the next screen, unfinished downloads are left alone, and the photo folder is recognised after being renamed. Whatever exists only on the iPhone is mentioned on the last screen.
 - Nothing to install: Python and exiftool are inside the app.
 
 **Get it:** GitHub builds it on every push (*Actions* → newest run → *Artifacts* → `FolderBuddy`), or run `sh mac/build.sh` on a Mac. One file for Intel and Apple chips, macOS 14 or newer.
@@ -80,7 +81,7 @@ Phones that connect via MTP (most Android phones, iPhones) don't appear as a dri
 
 ## 🖼️ Supported File Types
 
-- **Images:** `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif`, `.gif`, `.heic`, `.heif`
+- **Images:** `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif`, `.gif`, `.heic`, `.heif`, `.webp`, `.avif`, `.jxl`
 - **Videos:** `.mp4`, `.mov`, `.avi`, `.mkv`, `.hevc`, `.webm`, `.3gp`, `.wmv`, `.m4v`, `.mts`, `.m2ts`
 - **RAW:** `.cr2`, `.cr3`, `.nef`, `.arw`, `.dng`, `.rw2`, `.orf`, `.raf`
 

@@ -113,6 +113,44 @@ class TestDates(TempDirs):
                 self.assertEqual(fb.read_dates_batch([src])[src][0],
                                  datetime(2024, 7, 14, 18, 22, 5))
 
+    @patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True)
+    def test_app_works_when_exiftool_does_not(self):
+        src = make(self.root / "in" / "a.jpg", jpeg("2024:07:14 18:22:05"))
+        when = datetime(2024, 7, 14, 18, 22, 5)
+        for command in ([str(self.root)],                          # not a program
+                        [sys.executable, "-c", "raise SystemExit(1)"],
+                        [sys.executable, "-c", "print('no JSON')"]):
+            with patch.object(fb, "exiftool_command", lambda c=command: c):
+                self.assertEqual(fb.read_dates_batch([src])[src][0], when, command)
+        # A damaged file that it never finishes with.
+        never = [sys.executable, "-c", "import time; time.sleep(60)"]
+        real_run = subprocess.run
+
+        def impatient(*args, **kwargs):
+            self.assertGreater(kwargs["timeout"], 30)
+            return real_run(*args, **{**kwargs, "timeout": .3})
+        with patch.object(fb, "exiftool_command", lambda: never), \
+                patch.object(fb.subprocess, "run", impatient):
+            self.assertEqual(fb.read_dates_batch([src])[src][0], when)
+
+    def test_settings_survive_any_folder_name(self):
+        ini = self.root / "folderbuddy.ini"
+        for name in ("100 % Urlaub", "%(home)s", "Fotos [alt] = neu; #1", "Ängström"):
+            fb.save_settings({"dest": f"/Users/mama/{name}"}, ini)
+            self.assertEqual(fb.load_settings(ini)["dest"], f"/Users/mama/{name}")
+
+    def test_photos_matter_more_than_log_and_cache(self):
+        src = make(self.root / "in" / "a.jpg", jpeg("2024:07:14 18:22:05"))
+        in_the_way = make(self.root / "file", b"x")
+        with patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True), \
+                patch.object(fb.HashCache, "save", side_effect=PermissionError):
+            importer = fb.Importer(self.dest, month_style="german",
+                                   log_file=in_the_way / "log.csv")
+            importer.open()
+            importer.add([src])
+            importer.close()
+        self.assertEqual(list(self.tree()), ["2024/07_Juli/a.jpg"])
+
 
 @patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True)
 class TestSources(TempDirs):
@@ -237,6 +275,59 @@ class TestSources(TempDirs):
         found = sources.find_downloads(downloads, self.importer())
         self.assertEqual({d.title: d.check.total for d in found},
                          {"Einzelne Fotos": 1, "Urlaub": 1, "iCloud-Fotos": 3})
+
+    def test_unfinished_downloads_are_no_photos(self):
+        downloads = self.root / "Downloads"
+        half = jpeg("2024:07:14 18:22:05")[:40]
+        make(downloads / "firefox.HEIC", b"")                    # still empty
+        make(downloads / "firefox.HEIC.part", half)
+        make(downloads / "safari.JPG.download" / "safari.JPG", half)
+        make(downloads / "chrome.crdownload", half)
+        make(downloads / "Urlaub" / "b.JPG.download" / "b.JPG", half)
+        with zipfile.ZipFile(downloads / "leer.zip", "w") as z:
+            z.writestr("a.jpg", b"")
+        self.assertEqual(sources.find_downloads(downloads, self.importer()), [])
+        self.assertTrue(sources.download_running(downloads))
+        # Aborted last week: nobody has to wait for that any more.
+        for path in downloads.rglob("*"):
+            os.utime(path, (time.time() - 7 * 86400,) * 2)
+        self.assertFalse(sources.download_running(downloads))
+
+    def test_folders_that_are_no_photo_folders(self):
+        home = self.root / "home"
+        make(home / "Library" / "Caches" / "icon.png", b"icon")
+        make(home / "Pictures" / "a.jpg", jpeg("2024:07:14 18:22:05"))
+        make(home / "Pictures" / "Spiel.app" / "logo.png", b"logo")
+        make(home / "Pictures" / "Mediathek.photoslibrary" / "x.jpg", b"x")
+        with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
+            for folder in (home, home.parent, Path(home.anchor), home / "Library",
+                           home / "Pictures" / "Spiel.app",
+                           home / "Pictures" / "Mediathek.photoslibrary"):
+                with self.assertRaises(sources.BadSource, msg=str(folder)):
+                    sources.FolderSource.from_folder(folder)
+            found = sources.FolderSource.from_folder(home / "Pictures")
+            self.assertEqual([i.name for i in found.items()], ["a.jpg"])
+            # A link to the home folder must not spoil the whole list.
+            try:
+                (home / "Pictures" / "Zuhause").symlink_to(home, True)
+            except OSError:
+                return  # Windows doesn't let everybody do that
+            self.assertEqual([d.title for d in sources.find_downloads(
+                home / "Pictures", self.importer())], ["Einzelne Fotos"])
+
+    @unittest.skipIf(getattr(os, "geteuid", lambda: 0)() == 0, "root may do anything")
+    def test_forbidden_folder_does_not_look_empty(self):
+        folder = self.root / "zu"
+        make(folder / "a.jpg", b"x")
+        folder.chmod(0)
+        self.addCleanup(folder.chmod, 0o700)
+        with self.assertRaises(PermissionError):
+            sources.FolderSource.from_folder(folder)
+
+    def test_searching_a_big_folder_can_be_cancelled(self):
+        make(self.root / "in" / "a.jpg", b"x")
+        with self.assertRaises(fb.Cancelled):
+            sources.FolderSource.from_folder(self.root / "in", cancelled=lambda: True)
 
     def test_live_photo_counts_as_one_photo(self):
         def item(name, taken=None):
@@ -632,6 +723,33 @@ class TestWindow(TempDirs):
         window.start.phone.click()
         self.wait_until("Alles schon auf dem Mac")
 
+    def test_nothing_stays_behind_without_a_word(self):
+        """Whoever reads "Fertig!" may delete the photos on the phone."""
+        self.photos(self.camera_roll, 2)
+        make(self.camera_roll / "IMG_3.WEBP", b"RIFF....WEBP from a website")
+        make(self.camera_roll / "IMG_4.AVIF", b"....ftypavif")
+        make(self.camera_roll / "IMG_1.AAE", b"only says what was edited")
+        window = self.window("delay=0.02,icloud=1")
+        window.start.phone.click()
+        text = self.wait_until("4 neue Fotos")
+        self.assertIn("nur in der iCloud liegen", text)
+        self.assertNotIn("kennt", text)
+        window.show_start()
+
+        make(self.camera_roll / "IMG_5.XYZ", b"a type that doesn't exist yet")
+        window.close()
+        window = self.window("delay=0.02,icloud=1")
+        window.start.phone.click()
+        self.wait_until("4 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        text = self.wait_until("Fertig!")
+        self.assertIn("nur in der iCloud liegen", text)
+        self.assertIn("Eine Datei bleibt nur auf dem iPhone, weil FolderBuddy sie "
+                      "nicht kennt: IMG_5.XYZ", text)
+        self.shot("13 Fertig mit Hinweis")
+        self.assertEqual({p.suffix for p in fb.walk_files(self.dest)},
+                         {".JPG", ".WEBP", ".AVIF"})
+
     def test_cable_pulled_and_plugged_in_again(self):
         self.photos(self.camera_roll, 6)
         window = self.window("delay=0.02,unplug=2")
@@ -709,6 +827,56 @@ class TestWindow(TempDirs):
         self.wait_until("In „Downloads“ sind keine Fotos")
         self.shot("9 Keine Downloads")
 
+    def test_download_still_running(self):
+        downloads = self.home / "Downloads"
+        make(downloads / "iCloud-Fotos.zip.download" / "iCloud-Fotos.zip", b"PK half")
+        window = self.window()
+        window.start.mac.click()
+        self.wait_until("Der Download läuft noch")
+        self.shot("14 Download läuft")
+        self.photos(downloads / "Urlaub", 2)
+        self.press_yellow("Noch einmal nachsehen")
+        self.wait_for(lambda: window.screen_name == "DownloadsScreen")
+        self.assertIn("Ein Download läuft noch, der fehlt hier.", self.where())
+        shutil.rmtree(downloads / "iCloud-Fotos.zip.download")
+        window.show_downloads()
+        self.wait_for(lambda: window.screen_name == "DownloadsScreen")
+        self.assertNotIn("läuft noch", self.where())
+
+    def test_no_access(self):
+        window = self.window()
+        with patch.object(sources, "find_downloads", side_effect=PermissionError):
+            window.start.mac.click()
+            self.wait_until("FolderBuddy darf den Ordner nicht öffnen")
+        window.message.other.click()        # allowed in the meantime
+        self.wait_until("In „Downloads“ sind keine Fotos")
+
+    def test_double_click(self):
+        """The second click must not press what the next screen has there."""
+        from PySide6.QtCore import QPoint, Qt
+        from PySide6.QtTest import QTest
+        self.photos(self.root / "in", 2)
+        window = self.window()
+        window.use_paths([self.root / "in"])
+        self.wait_until("2 neue Fotos")
+        yellow = window.message.yellow
+        spot = yellow.mapTo(window, yellow.rect().center())
+
+        def click():
+            target = window.childAt(spot) or window
+            QTest.mouseClick(target, Qt.MouseButton.LeftButton,
+                             pos=target.mapFrom(window, QPoint(spot)))
+        window.go(window.message)           # the screen has just appeared
+        click()
+        window.press_next()                 # the Return key
+        self.assertFalse(window.transferring)
+        self.wait_for(lambda: not window.settle.isActive())
+        click()
+        self.assertTrue(window.transferring)
+        click()                             # "Abbrechen" is near by now
+        window.press_next()
+        self.wait_until("2 Fotos sind jetzt auf dem Mac.")
+
     def test_dropped_zip_and_files(self):
         self.photos(self.root / "in", 3)
         archive = self.root / "Fotos.zip"
@@ -783,6 +951,63 @@ class TestWindow(TempDirs):
             (self.root / "Volumes" / "Backup").mkdir(parents=True)
             self.press_yellow("Noch einmal versuchen")
             self.wait_until("2 neue Fotos")
+
+    def test_photo_folder_renamed_or_gone(self):
+        self.photos(self.camera_roll, 3)
+        window = self.window()
+        window.start.phone.click()
+        self.wait_until("3 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("3 Fotos sind jetzt auf dem Mac.")
+        # Renamed: just go on with it.
+        new = self.dest.rename(self.dest.with_name("Meine 100 % Fotos"))
+        window.show_phone()
+        self.wait_until("Alles schon auf dem Mac")
+        self.assertEqual(self.app.load_settings()["dest"], str(new))
+        self.assertFalse(self.dest.exists())
+        # Put somewhere else: ask, instead of copying everything again.
+        elsewhere = new.rename(self.home / "Meine 100 % Fotos")
+        window.show_phone()
+        self.wait_until("Der Ordner „Meine 100 % Fotos“ ist weg")
+        self.shot("15 Ordner weg")
+        elsewhere.rename(new)
+        self.press_yellow("Noch einmal versuchen")
+        self.wait_until("Alles schon auf dem Mac")
+        shutil.rmtree(new)
+        window.show_phone()
+        self.wait_until("Der Ordner „Meine 100 % Fotos“ ist weg")
+        window.message.other.click()        # "Neuen Ordner anfangen"
+        self.wait_until("3 neue Fotos")
+
+    def test_settings_refuse_nonsense(self):
+        window = self.window()
+        window.show_settings()
+        screen = window.settings_screen
+        self.assertTrue(screen.dest.isReadOnly())
+        good = self.home / "Pictures" / "Sammlung"
+        good.mkdir(parents=True)
+
+        def choose(folder: Path) -> str:
+            with patch.object(self.app.QFileDialog, "getExistingDirectory",
+                              lambda *_: str(folder)), \
+                    patch.object(self.app.QMessageBox, "warning") as warning:
+                screen._choose()
+            return warning.call_args.args[2] if warning.called else ""
+        for folder in (self.home, Path(self.home.anchor), self.home / "Downloads",
+                       self.home / "Downloads" / "Urlaub"):
+            self.assertIn("nur für die Fotos", choose(folder), folder)
+        with patch.object(self.app.os, "access", lambda *_: False):
+            self.assertIn("nichts speichern", choose(good))
+        self.assertEqual(screen.dest.text(), str(self.dest))
+        self.assertEqual(choose(good), "")
+        self.assertEqual(screen.dest.text(), str(good))
+        screen.suffix.setText("../Ma/ma: neu? ")
+        self.press_yellow("Speichern")
+        self.assertEqual(window.settings["year_suffix"], "Mama neu")
+        # Version 1.0 let people type anything.
+        fb.save_settings({**window.settings, "dest": "abc"},
+                         self.app.data_folder() / "folderbuddy.ini")
+        self.assertEqual(self.app.load_settings()["dest"], str(self.dest))
 
     def test_settings(self):
         window = self.window()

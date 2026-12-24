@@ -35,6 +35,7 @@ import logging.handlers
 import os
 import platform
 import random
+import re
 import subprocess
 import tempfile
 import threading
@@ -57,7 +58,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QCheckBox,
 import main as fb
 import sources
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 log = fb.log
 
@@ -150,12 +151,43 @@ def load_settings() -> dict:
     if path.exists():
         saved = fb.load_settings(path)
         settings.update({k: saved[k] for k in settings if k != "dest" or saved[k]})
+    if not Path(settings["dest"]).expanduser().is_absolute():
+        settings["dest"] = defaults()["dest"]
     return settings
 
 
 def save_settings(settings: dict) -> None:
     data_folder().mkdir(parents=True, exist_ok=True)
     fb.save_settings(settings, data_folder() / "folderbuddy.ini")
+
+
+def in_use_file() -> Path:
+    """Holds the path of the photo folder once photos have been put there."""
+    return data_folder() / "in-use.txt"
+
+
+def was_in_use(dest: Path) -> bool:
+    try:
+        return in_use_file().read_text(encoding="utf-8") == str(dest)
+    except OSError:
+        return False
+
+
+def set_in_use(dest: Path | None) -> None:
+    try:
+        data_folder().mkdir(parents=True, exist_ok=True)
+        in_use_file().write_text(str(dest or ""), encoding="utf-8")
+    except OSError as e:
+        log.warning("Kann mir den Ordner nicht merken: %s", e)
+
+
+def renamed(dest: Path) -> Path | None:
+    """The photo folder under its new name. In Finder it's enough to press
+    Return and type something, so this happens to people."""
+    found = [folder for folder in dest.parent.iterdir()
+             if folder.suffix.lower() not in fb.SKIPPED_FOLDERS
+             and (folder / fb.DEFAULT_CACHE_NAME).is_file()]
+    return found[0] if len(found) == 1 else None
 
 
 def start_logging() -> None:
@@ -747,7 +779,6 @@ class StartScreen(Screen):
                                app.show_downloads)
         self.where = label("small")
         self.where.setWordWrap(False)
-        settings = button("quiet", "Einstellungen", app.show_settings)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(40, 40, 40, 24)
@@ -765,7 +796,9 @@ class StartScreen(Screen):
         bottom = QHBoxLayout()
         bottom.setContentsMargins(8, 0, 0, 0)
         bottom.addWidget(self.where, 1)
-        bottom.addWidget(settings)
+        if sys.platform != "darwin":
+            # On a Mac they are in the menu bar, where nobody ends up by accident.
+            bottom.addWidget(button("quiet", "Einstellungen", app.show_settings))
         layout.addLayout(bottom)
 
     def show_destination(self, dest: Path) -> None:
@@ -899,6 +932,9 @@ class MessageScreen(SideBySide):
 
 
 class DownloadsScreen(Screen):
+    DROP_HERE = "Du kannst einen Ordner auch einfach hier ins Fenster ziehen."
+    STILL_LOADING = "Ein Download läuft noch, der fehlt hier."
+
     def __init__(self, app: "Window"):
         super().__init__()
         self.app = app
@@ -919,8 +955,8 @@ class DownloadsScreen(Screen):
         bottom.setContentsMargins(8, 0, 0, 0)
         bottom.setSpacing(18)
         bottom.addWidget(button("other", "Anderen Ordner auswählen", app.pick_folder))
-        bottom.addWidget(label("small", "Du kannst einen Ordner auch einfach hier "
-                                        "ins Fenster ziehen."), 1)
+        self.hint = label("small", self.DROP_HERE)
+        bottom.addWidget(self.hint, 1)
         layout.addLayout(bottom)
 
     def show_downloads(self, downloads: list[sources.Download]) -> None:
@@ -965,8 +1001,9 @@ class SettingsScreen(Screen):
     def __init__(self, app: "Window"):
         super().__init__()
         self.app = app
-        self.dest = QLineEdit()
-        self.suffix = QLineEdit()
+        self.dest = QLineEdit(readOnly=True)    # only real folders: see _choose
+        self.dest.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.suffix = QLineEdit(maxLength=30)
         self.suffix.setPlaceholderText("leer lassen oder zum Beispiel Mama")
         self.months = QComboBox()
         for key, text in self.STYLES:
@@ -1031,21 +1068,36 @@ class SettingsScreen(Screen):
 
     def _update_example(self) -> None:
         now = datetime.now()
-        folder = (Path(self.dest.text().strip() or defaults()["dest"])
-                  / fb.year_folder_name(now.year, self.suffix.text().strip())
+        folder = (Path(self.dest.text())
+                  / fb.year_folder_name(now.year, self._clean_suffix())
                   / fb.month_folder_name(now.month, self.months.currentData() or "german"))
         set_text(self.example, f"Heute: {readable(folder)}")
+
+    def _clean_suffix(self) -> str:
+        """Only what may be part of a folder name, on any drive."""
+        return re.sub(r'[/\\:*?"<>|]', "", self.suffix.text()).strip(" .")
 
     def _choose(self) -> None:
         folder = QFileDialog.getExistingDirectory(
             self, "Wohin mit den Fotos?", self.dest.text())
-        if folder:
+        if not folder:
+            return
+        chosen, downloads = Path(folder), Path.home() / "Downloads"
+        if (sources.is_too_much(chosen) or chosen == downloads
+                or downloads in chosen.parents):
+            # Everything in there would count as "already on the Mac".
+            QMessageBox.warning(self, "FolderBuddy",
+                                "Nimm einen Ordner, der nur für die Fotos da ist.")
+        elif not os.access(chosen, os.W_OK):
+            QMessageBox.warning(self, "FolderBuddy",
+                                "In diesem Ordner darf FolderBuddy nichts speichern.")
+        else:
             self.dest.setText(folder)
 
     def _save(self) -> None:
         self.app.settings = {
-            "dest": self.dest.text().strip() or defaults()["dest"],
-            "year_suffix": self.suffix.text().strip().strip("/\\"),
+            "dest": self.dest.text(),
+            "year_suffix": self._clean_suffix(),
             "month_style": self.months.currentData(),
             "copy": not self.move_files.isChecked(),
         }
@@ -1090,8 +1142,14 @@ class Window(QMainWindow):
             self.screens.addWidget(screen)
         self.setFixedSize(880, 580)
 
+        # Many people double-click everything. The second click must not hit
+        # whatever button the next screen has in the same place.
+        self.settle = QTimer(self, singleShot=True)
+        self.settle.timeout.connect(lambda: self.ignore_clicks(False))
+
         for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            QShortcut(QKeySequence(key), self, activated=self.press_next)
+            QShortcut(QKeySequence(key), self, activated=self.press_next,
+                      autoRepeat=False)
         if sys.platform == "darwin":
             action = QAction("Einstellungen …", self, triggered=self.show_settings)
             action.setMenuRole(QAction.MenuRole.PreferencesRole)
@@ -1107,8 +1165,14 @@ class Window(QMainWindow):
     def screen_name(self) -> str:
         return type(self.screens.currentWidget()).__name__
 
+    def ignore_clicks(self, ignore: bool) -> None:
+        self.screens.setAttribute(
+            Qt.WidgetAttribute.WA_TransparentForMouseEvents, ignore)
+
     def go(self, screen: Screen) -> None:
         self.offered = None
+        self.ignore_clicks(True)
+        self.settle.start(QApplication.doubleClickInterval())
         self.screens.setCurrentWidget(screen)
         if screen.next is not None:
             screen.next.setFocus()
@@ -1125,6 +1189,8 @@ class Window(QMainWindow):
             self.show_start()
 
     def press_next(self) -> None:
+        if self.settle.isActive():
+            return
         focused = self.focusWidget()
         if isinstance(focused, QAbstractButton):
             focused.click()
@@ -1167,6 +1233,16 @@ class Window(QMainWindow):
         drive = drive_of(dest)
         if drive is not None and not drive.is_dir():
             raise sources.DestinationGone
+        if not dest.is_dir() and was_in_use(dest):
+            # Starting afresh would copy every single photo again.
+            new = renamed(dest) if dest.parent.is_dir() else None
+            if new is None:
+                raise sources.DestinationMoved
+            log.info("%s heißt jetzt %s", dest, new.name)
+            dest = new
+            self.settings["dest"] = str(dest)
+            save_settings(self.settings)
+            set_in_use(dest)
         importer = fb.Importer(
             dest, year_suffix=self.settings["year_suffix"],
             month_style=self.settings["month_style"], copy=self.settings["copy"],
@@ -1195,6 +1271,16 @@ class Window(QMainWindow):
                 name, "Deine Fotos werden darauf gesammelt. Schließ sie an und "
                       "versuch es noch einmal." if drive else
                 f"{readable(dest)} ist nicht mehr da.", next=again)
+        elif isinstance(error, sources.DestinationMoved):
+            def start_over() -> None:
+                set_in_use(None)
+                self.last_step()
+            self.message.say(
+                f"Der Ordner „{dest.name}“ ist weg",
+                f"Darin sind deine Fotos. Er gehört hierhin: {readable(dest.parent)}\n"
+                "Vielleicht wurde er verschoben oder liegt im Papierkorb. Leg ihn "
+                "zurück, dann geht es weiter.",
+                next=again, other=("Neuen Ordner anfangen", start_over))
         elif isinstance(error, sources.BadSource):
             self.message.say("Das hat nicht geklappt", str(error),
                              next=("Anderen Ordner auswählen", self.pick_folder))
@@ -1255,19 +1341,31 @@ class Window(QMainWindow):
         folder = Path.home() / "Downloads"
         cancelled = self.is_current()
 
-        def work() -> list[sources.Download]:
+        def work() -> tuple[list[sources.Download], bool]:
             if not folder.is_dir():
-                return []
+                return [], False
             importer = self.open_importer()
             try:
-                return sources.find_downloads(folder, importer, cancelled)
+                return (sources.find_downloads(folder, importer, cancelled),
+                        sources.download_running(folder))
             finally:
                 importer.close()
 
         self.busy("Downloads werden durchgesehen")
-        self.run(work, self.downloads_found)
+        self.run(work, lambda found: self.downloads_found(*found))
 
-    def downloads_found(self, downloads: list[sources.Download]) -> None:
+    def downloads_found(self, downloads: list[sources.Download],
+                        still_loading: bool) -> None:
+        set_text(self.downloads.hint, self.downloads.STILL_LOADING if still_loading
+                 else self.downloads.DROP_HERE)
+        if not downloads and still_loading:
+            self.message.say(
+                "Der Download läuft noch",
+                "Warte, bis er fertig ist, und sieh dann noch einmal nach.",
+                next=("Noch einmal nachsehen", self.show_downloads),
+                other=("Anderen Ordner auswählen", self.pick_folder))
+            self.go(self.message)
+            return
         if not downloads:
             self.message.say(
                 "In „Downloads“ sind keine Fotos",
@@ -1324,16 +1422,17 @@ class Window(QMainWindow):
         self.last_step = lambda: self.use_paths(paths)
         keep = self.settings["copy"]
         if len(paths) == 1 and paths[0].suffix.lower() == ".zip":
-            self.compare(lambda: sources.ZipSource(paths[0]))
+            self.compare(lambda _cancelled: sources.ZipSource(paths[0]))
         elif len(paths) == 1 and paths[0].is_dir():
-            self.compare(lambda: sources.FolderSource.from_folder(
-                paths[0], keep_originals=keep))
+            self.compare(lambda cancelled: sources.FolderSource.from_folder(
+                paths[0], cancelled=cancelled, keep_originals=keep))
         else:
-            def collect() -> sources.FolderSource:
+            def collect(cancelled) -> sources.FolderSource:
                 files = [p for p in paths if p.is_file() and sources.is_media(p.name)]
                 for folder in paths:
                     if folder.is_dir():
-                        files += sources.FolderSource.from_folder(folder).paths
+                        files += sources.FolderSource.from_folder(
+                            folder, cancelled=cancelled).paths
                 return sources.FolderSource(files, "Fotos", keep_originals=keep)
             self.compare(collect)
 
@@ -1351,11 +1450,11 @@ class Window(QMainWindow):
 
     # ------------------------------------------------------- what's new here
 
-    def compare(self, source: sources.Source | Callable[[], sources.Source]) -> None:
+    def compare(self, source: sources.Source | Callable[..., sources.Source]) -> None:
         cancelled = self.is_current()
 
         def work() -> tuple[sources.Source, sources.Check]:
-            actual = source() if callable(source) else source
+            actual = source(cancelled) if callable(source) else source
             importer = self.open_importer()
             try:
                 return actual, sources.check(actual, importer, cancelled)
@@ -1382,16 +1481,16 @@ class Window(QMainWindow):
             say(amount(check.photos, check.videos, new=True),
                 "\n".join(filter(None, (known, stays)))
                 or "Du brauchst nur noch auf den gelben Knopf zu drücken.",
-                small=self.icloud_note(source), image=image,
+                small=self.phone_note(source), image=image,
                 next=("Jetzt übertragen", lambda: self.begin(source, check)))
         elif check.known:
             say("Alles schon auf dem Mac", "Hier sind keine neuen Fotos dabei.",
-                small=self.icloud_note(source), image=image,
+                small=self.phone_note(source), image=image,
                 next=("Fotos ansehen", lambda: self.open_photos([])))
         elif source.is_phone:
             say("Das iPhone zeigt keine Fotos",
                 "Entsperr es, zieh das Kabel ab und steck es noch einmal ein.",
-                small=self.icloud_note(source), image=image,
+                small=self.phone_note(source), image=image,
                 next=("Noch einmal versuchen", self.show_phone))
         else:
             say("Hier sind keine Fotos",
@@ -1404,15 +1503,28 @@ class Window(QMainWindow):
             self.show_what_is_in(source, check)
 
     @staticmethod
-    def icloud_note(source: sources.Source) -> str:
-        if source.is_phone and source.phone.icloud_photos:
-            return ("Auf diesem iPhone ist iCloud-Fotos eingeschaltet. Fotos, die nur "
-                    "in der iCloud liegen, kommen nicht durch das Kabel.")
-        return ""
+    def phone_note(source: sources.Source) -> str:
+        """What is on the iPhone only. Nobody should find that out after
+        having deleted the photos there."""
+        if not source.is_phone:
+            return ""
+        notes = []
+        if source.phone.icloud_photos:
+            notes.append("Auf diesem iPhone ist iCloud-Fotos eingeschaltet. Fotos, die "
+                         "nur in der iCloud liegen, kommen nicht durch das Kabel.")
+        if names := source.unknown():
+            notes.append(
+                ("Eine Datei bleibt" if len(names) == 1 else
+                 f"{number(len(names))} Dateien bleiben")
+                + " nur auf dem iPhone, weil FolderBuddy sie nicht kennt: "
+                + ", ".join(names[:3]) + (" …" if len(names) > 3 else ""))
+        return "\n".join(notes)
 
     # -------------------------------------------------------------- transfer
 
     def begin(self, source: sources.Source, check: sources.Check) -> None:
+        if self.transferring:
+            return
         self.transferring, self.stop_requested = True, False
         self.source = source
         self.previewed: Path | None = None
@@ -1443,6 +1555,8 @@ class Window(QMainWindow):
                     result = sources.transfer(source, check.new, importer,
                                               on_progress,
                                               lambda: self.stop_requested)
+                    if result.total:
+                        set_in_use(importer.dest)
                 finally:
                     importer.close()
             finally:
@@ -1543,7 +1657,7 @@ class Window(QMainWindow):
                 other=view if result.total else more)
         elif not result.total:
             say("Alles schon auf dem Mac", "Es waren keine neuen Fotos dabei.",
-                back=False, next=view, other=more)
+                small=self.phone_note(self.source), back=False, next=view, other=more)
         else:
             drive = drive_of(Path(self.settings["dest"]))
             unplug = ""
@@ -1555,6 +1669,7 @@ class Window(QMainWindow):
             say("Fertig!",
                 f"{arrived} {'ist' if is_one else 'sind'} jetzt "
                 + (f"auf „{drive.name}“." if drive else "auf dem Mac.") + unplug,
+                small=self.phone_note(self.source),
                 photos=photos, back=False, next=view, other=more)
         self.go(self.message)
         QApplication.alert(self)
