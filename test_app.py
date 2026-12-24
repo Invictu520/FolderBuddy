@@ -337,8 +337,15 @@ class TestSources(TempDirs):
             fb.safe_transfer(src, target, copy=False, careful=True)
         self.assertTrue(src.exists())
         self.assertFalse(target.exists())
+        # Written, but the drive is gone before it has listed the file.
+        with patch.object(fb, "_wait_until_listed", side_effect=OSError(6, "gone")), \
+                self.assertRaises(OSError):
+            fb.safe_transfer(src, target, copy=False, careful=True)
+        self.assertTrue(src.exists())
+        target.unlink()
         fb.safe_transfer(src, target, copy=False, careful=True)     # for real
         self.assertEqual(target.stat().st_size, 3_000_000)
+        self.assertFalse(src.exists())
 
     def test_disk_full_is_noticed_before_anything_is_copied(self):
         make(self.root / "in" / "a.jpg", b"x" * 100)
@@ -1416,7 +1423,7 @@ class TestDriveFormats(RealDrive, TempDirs):
                 before = self.tree()
                 self.pull()
                 self.plug_in()
-                self.assertEqual(self.tree(), before)
+                self.assertEqual(self.tree(), before, filesystem)
                 # Everything is known. On FAT32 it can take a second look for
                 # that: after pulling the drive, the dates of the files are gone.
                 unread = None if "FAT32" in filesystem else AssertionError
@@ -1460,6 +1467,42 @@ class TestDriveFormats(RealDrive, TempDirs):
         print("photos after each time the drive was pulled:", counts, flush=True)
         transfer()
         self.assertEqual(len(arrived()), 24)
+
+
+    @patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True)
+    def test_moving_never_loses_a_photo(self):
+        """"Verschieben" deletes the original: it may only do that once the drive
+        would still have the photo if somebody pulled it that very moment."""
+        self.make_drive("MS-DOS FAT32")
+        for delay in (None, None, None, .02, .05, .1, .2, .4):
+            self.dest = self.DRIVE / f"Fotos {delay} {time.monotonic_ns()}"
+            folder = self.root / "in" / self.dest.name
+            photos = {}
+            for i in range(12):
+                path = make(folder / f"IMG_{i}.JPG",
+                            jpeg("2026:03:08 10:00:00", os.urandom(300_000 + i)))
+                photos[path.name] = path.read_bytes()
+            source = sources.FolderSource.from_folder(folder, keep_originals=False)
+            hand = threading.Timer(delay or 0, self.pull)
+            if delay:
+                hand.start()
+            try:
+                with fb.Importer(self.dest, lazy=True, careful=True) as importer:
+                    sources.transfer(source, source.items(), importer)
+            except (OSError, sources.DestinationGone):
+                pass
+            hand.join() if delay else self.pull()
+            self.plug_in()
+            there = {p.name: p.read_bytes() for p in fb.walk_files(self.dest)
+                     if p.suffix != ".partial"} if self.dest.is_dir() else {}
+            still_here = {p.name for p in folder.iterdir()}
+            print(f"pulled after {delay or 'everything'}: {len(there)} on the drive, "
+                  f"{len(still_here)} originals left", flush=True)
+            for name, content in photos.items():
+                if name in there:
+                    self.assertEqual(there[name], content)
+                else:
+                    self.assertIn(name, still_here, "lost")
 
 
 @unittest.skipUnless(sys.platform == "darwin", "needs a Mac")

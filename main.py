@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import csv
+import errno
 import hashlib
 import json
 import logging
@@ -747,13 +748,35 @@ class Cancelled(Exception):
     """The user pressed "Abbrechen"."""
 
 
+def _flush(fd: int) -> None:
+    try:
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)  # macOS: including the drive's own cache
+    except (AttributeError, OSError):       # other systems, some drives
+        os.fsync(fd)
+
+
 def _wait_until_written(f) -> None:
     """Return when the data is on the drive, not just on its way there."""
     f.flush()
-    try:
-        fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)  # macOS: including the drive's cache
-    except (AttributeError, OSError):               # other systems, some drives
-        os.fsync(f.fileno())
+    _flush(f.fileno())
+
+
+def _wait_until_listed(dst: Path) -> None:
+    """The same for the entries in the folders that lead to the file (month,
+    year, destination). FAT32 in particular takes its time with them, and
+    without them nobody finds the file again."""
+    if os.name == "nt":
+        return  # folders can't be opened there
+    for folder in list(dst.parents)[:3]:
+        fd = os.open(folder, os.O_RDONLY)   # raises if the drive is gone
+        try:
+            _flush(fd)
+        except OSError as e:
+            if e.errno not in (errno.EINVAL, errno.ENOTSUP):
+                raise
+            os.sync()                       # not for folders on this drive
+        finally:
+            os.close(fd)
 
 
 def _copy_dates(src: Path, dst: Path) -> None:
@@ -790,7 +813,8 @@ def safe_transfer(src: Path, dst: Path, copy: bool,
 
     With `careful=True` the file only gets its final name when all of it is
     really on the drive. So if somebody pulls the cable, a photo is either
-    there or missing, but never there and broken.
+    there or missing, but never there and broken. And the source isn't deleted
+    before the drive would find the file again.
 
     Note: hashing during read gives us the source's hash for free, which is
     plenty for dedup. It does not protect against silent disk write
@@ -828,6 +852,8 @@ def safe_transfer(src: Path, dst: Path, copy: bool,
                 pass
         raise
 
+    if careful:
+        _wait_until_listed(dst)
     if not copy:
         try:
             src.unlink()
