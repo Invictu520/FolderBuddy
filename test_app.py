@@ -6,13 +6,16 @@ Apple's ImageCaptureCore is tested as well, with a stand-in for the phone.
 """
 
 import faulthandler
+import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -236,6 +239,48 @@ class TestSources(TempDirs):
         self.run_all(source)
         self.assertEqual(sources.check(source, self.importer()).new, [])
 
+    def test_photos_on_a_full_drive_are_only_read_when_needed(self):
+        for i in range(40):
+            make(self.dest / "Alte Fotos" / f"alt {i}.jpg", b"old" * (100 + i))
+        same = make(self.dest / "Alte Fotos" / "Oma.jpg", jpeg("2020:01:01 10:00:00"))
+        make(self.root / "in" / "IMG_7.JPG", same.read_bytes())     # other name
+        make(self.root / "in" / "IMG_8.JPG", jpeg("2020:01:02 10:00:00", b"new"))
+        read = []
+        real = fb.compute_hash
+        with patch.object(fb, "compute_hash", lambda p: read.append(Path(p)) or real(p)):
+            for _ in range(2):
+                importer = fb.Importer(self.dest, month_style="german", copy=True,
+                                       lazy=True)
+                importer.open()
+                source = sources.FolderSource.from_folder(self.root / "in")
+                check = sources.check(source, importer)
+                self.assertEqual(check.known + check.total, 2)
+                self.assertEqual([i.name for i in check.new], ["IMG_8.JPG"][:check.total])
+                sources.transfer(source, check.new, importer)
+                importer.close()
+        self.assertEqual(check.total, 0)
+        self.assertEqual({p.name for p in read if self.dest in p.parents}, {"Oma.jpg"})
+        # Version 1 of the script takes everything in this file for granted.
+        cache = json.loads((self.dest / fb.DEFAULT_CACHE_NAME).read_text())
+        self.assertTrue(cache and all(entry["sha1"] for entry in cache.values()))
+
+    def test_drive_that_stores_less_than_a_mac(self):
+        """exFAT and FAT32: no permissions, coarse times, umlauts in two parts."""
+        src = make(self.root / "in" / "Übung.jpg", jpeg("2024:07:14 18:22:05"),
+                   datetime(2024, 7, 14, 18, 22, 5, 678000))
+        with patch.object(fb.shutil, "copystat", side_effect=OSError(22, "Invalid")):
+            source = sources.FolderSource.from_folder(self.root / "in")
+            result = sources.transfer(source, source.items(), self.importer())
+        self.assertEqual((result.total, result.failed), (1, []))
+        copied = next(fb.walk_files(self.dest))
+        self.assertAlmostEqual(copied.stat().st_mtime, src.stat().st_mtime, delta=.01)
+        os.utime(copied, (0, int(src.stat().st_mtime) // 2 * 2))
+        copied.rename(copied.with_name(unicodedata.normalize("NFD", copied.name)))
+        importer = fb.Importer(self.dest, lazy=True)
+        importer.open()
+        with patch.object(fb, "compute_hash", side_effect=AssertionError):
+            self.assertEqual(sources.check(source, importer).new, [])
+
     def test_broken_zip(self):
         path = make(self.root / "kaputt.zip", b"PK\x03\x04 but not really")
         with self.assertRaises(sources.BadSource):
@@ -252,6 +297,29 @@ class TestSources(TempDirs):
         self.assertEqual((result.ended, result.photos), ("cancelled", 2))
         self.assertEqual(len(self.tree()), 2)
         self.assertFalse(list(self.dest.rglob("*.partial")))
+
+    def test_lost_destination_stops_everything_at_once(self):
+        """Not after reading the whole phone, and without a new folder."""
+        files = [make(self.root / "in" / f"{i}.jpg", jpeg("2024:07:14 18:22:05",
+                      bytes([i]) * i)) for i in range(1, 40)]
+        with zipfile.ZipFile(self.root / "a.zip", "w") as z:
+            for path in files:
+                z.write(path, path.name)
+        for source in (sources.FolderSource.from_folder(self.root / "in"),
+                       sources.ZipSource(self.root / "a.zip")):
+            shutil.rmtree(self.dest, ignore_errors=True)
+            seen = []
+
+            def pull(progress, seen=seen):
+                if progress.files > 13 and self.dest.exists():
+                    seen.append(progress.files)
+                    self.dest.rename(self.root / f"pulled {source.title}")
+            importer = self.importer()
+            with self.assertRaises(sources.DestinationGone):
+                sources.transfer(source, source.items(), importer,
+                                 lambda p: (pull(p), seen.append(p.files)))
+            self.assertFalse(self.dest.exists())
+            self.assertLess(max(seen), 28)
 
     def test_disk_full_is_noticed_before_anything_is_copied(self):
         make(self.root / "in" / "a.jpg", b"x" * 100)
@@ -594,7 +662,7 @@ except ImportError:
 
 
 @unittest.skipUnless(PySide6, "needs PySide6")
-class TestWindow(TempDirs):
+class WindowTests(TempDirs):
     """Clicks through the app the way its users do.
 
     With FOLDERBUDDY_SCREENSHOTS=folder every screen is saved as a picture.
@@ -626,6 +694,29 @@ class TestWindow(TempDirs):
                         patch.object(fb, "open_folder", self.opened.append)):
             patcher.start()
             self.addCleanup(patcher.stop)
+        self.app.save_settings(self.app.defaults())     # not the first start
+
+    def pretend_drives(self) -> Path:
+        """Folders in here count as external drives. Returns the first one."""
+        volumes = self.root / "Volumes"
+
+        def drive_of(path: Path) -> Path | None:
+            inside = Path(path).is_relative_to(volumes) and Path(path) != volumes
+            return volumes / Path(path).relative_to(volumes).parts[0] if inside else None
+        for name, function in (("drive_of", drive_of), ("is_connected", Path.is_dir)):
+            patcher = patch.object(self.app, name, function)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        (volumes / "Backup").mkdir(parents=True)
+        return volumes / "Backup"
+
+    def choose(self, folder: Path) -> str:
+        """"Ändern" in the settings. Returns the objection, if there is any."""
+        with patch.object(self.app.QFileDialog, "getExistingDirectory",
+                          lambda *_: str(folder)), \
+                patch.object(self.app.QMessageBox, "warning") as warning:
+            self.window_.settings_screen._choose()
+        return warning.call_args.args[2] if warning.called else ""
 
     def photos(self, folder: Path, count: int, start: int = 1) -> None:
         from PySide6.QtGui import QColor, QImage
@@ -695,7 +786,8 @@ class TestWindow(TempDirs):
             Path(folder).mkdir(parents=True, exist_ok=True)
             self.window_.grab().save(str(Path(folder, f"{name}.png")))
 
-    # ------------------------------------------------------------------
+
+class TestWindow(WindowTests):
 
     def test_iphone(self):
         self.photos(self.camera_roll, 14)
@@ -939,18 +1031,89 @@ class TestWindow(TempDirs):
             self.press_yellow("Jetzt übertragen")
             self.wait_until("Auf dem Mac ist zu wenig Platz")
 
-    def test_drive_is_missing(self):
-        self.photos(self.root / "in", 2)
+    def test_first_start_asks_for_the_destination(self):
+        (self.app.data_folder() / "folderbuddy.ini").unlink()
+        drive = self.pretend_drives()
         window = self.window()
-        window.settings["dest"] = str(self.root / "Volumes" / "Backup" / "Fotos")
-        with patch.object(self.app, "drive_of",
-                          lambda p: self.root / "Volumes" / "Backup"):
-            window.use_paths([self.root / "in"])
-            self.wait_until("Die Festplatte „Backup“ fehlt")
-            self.shot("11 Festplatte fehlt")
-            (self.root / "Volumes" / "Backup").mkdir(parents=True)
+        self.assertIn("Einmal einrichten", self.where())
+        self.assertIn("Das ist auf diesem Mac.", self.where())
+        self.assertFalse(window.settings_screen.cancel.isVisible())
+        # Whoever picks the whole drive doesn't want year folders all over it.
+        self.assertEqual(self.choose(drive), "")
+        self.assertEqual(window.settings_screen.dest.text(), str(drive / "Fotos"))
+        self.assertIn("Das ist auf der Festplatte „Backup“.", self.where())
+        self.shot("16 Einmal einrichten")
+        self.press_yellow("Speichern")
+        self.assertIn("gesammelt in: Backup › Fotos", self.where())
+        window.close()
+        self.assertEqual(self.window().screen_name, "StartScreen")
+
+    def test_external_drive(self):
+        drive = self.pretend_drives()
+        self.app.save_settings({**self.app.defaults(), "dest": str(drive / "Fotos")})
+        self.dest = drive / "Fotos"
+        self.photos(self.camera_roll, 3)
+        unplugged = drive.with_name(".unplugged")
+        window = self.window()
+        window.start.phone.click()
+        self.wait_until("3 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        text = self.wait_until("3 Fotos sind jetzt auf „Backup“.")
+        self.assertIn("die Festplatte erst nach dem Auswerfen", text)
+        self.assertEqual(len(self.tree()), 3)
+        self.shot("17 Fertig auf der Festplatte")
+        # Some photo from the drive is still open.
+        with patch.object(self.app, "eject", side_effect=self.app.StillInUse):
+            self.press_yellow("Festplatte auswerfen")
+            self.wait_until("„Backup“ wird noch benutzt")
+            self.shot("18 Noch benutzt")
+        with patch.object(self.app, "eject", lambda d: d.rename(unplugged)):
             self.press_yellow("Noch einmal versuchen")
-            self.wait_until("2 neue Fotos")
+            self.wait_until("Festplatte jetzt abziehen")
+        self.shot("19 Abziehen")
+        window.message.other.click()
+        self.assertIn("„Backup“ ist gerade nicht angeschlossen", self.where())
+        # The drive is asked for before the phone is read, not after.
+        window.start.phone.click()
+        self.assertIn("Die Festplatte „Backup“ fehlt", self.where())
+        self.shot("11 Festplatte fehlt")
+        unplugged.rename(drive)     # nobody has to press anything
+        self.wait_until("Alles schon auf „Backup“")
+        self.assertEqual([b.text() for b in self.check_yellow()],
+                         ["Festplatte auswerfen"])
+
+    def test_drive_that_can_only_be_read(self):
+        drive = self.pretend_drives()
+        window = self.window()
+        with patch.object(self.app, "is_read_only", lambda d: d == drive):
+            window.show_settings()
+            self.assertIn("NTFS", self.choose(drive))
+            self.assertEqual(window.settings_screen.dest.text(), str(self.dest))
+            # It could be written to when it was chosen.
+            window.settings["dest"] = str(drive / "Fotos")
+            window.show_downloads()
+            self.assertIn("NTFS", self.wait_until("Auf „Backup“ lässt sich nichts"))
+            self.shot("20 Nur lesen")
+
+    def test_drive_pulled_in_the_middle(self):
+        drive = self.pretend_drives()
+        self.app.save_settings({**self.app.defaults(), "dest": str(drive / "Fotos")})
+        self.dest = drive / "Fotos"
+        self.photos(self.camera_roll, 30)
+        window = self.window("delay=0.1")
+        window.start.phone.click()
+        self.wait_until("30 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("Foto 15 von 30")
+        unplugged = drive.rename(drive.with_name(".unplugged"))
+        self.wait_until("Die Festplatte „Backup“ fehlt")
+        self.assertFalse(drive.exists())    # nothing may land on the Mac instead
+        unplugged.rename(drive)
+        text = self.wait_until("neue Fotos")
+        self.assertIn("hast du schon auf „Backup“", text)
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("Fertig!")
+        self.assertEqual(len(self.tree()), 30)
 
     def test_photo_folder_renamed_or_gone(self):
         self.photos(self.camera_roll, 3)
@@ -986,20 +1149,13 @@ class TestWindow(TempDirs):
         self.assertTrue(screen.dest.isReadOnly())
         good = self.home / "Pictures" / "Sammlung"
         good.mkdir(parents=True)
-
-        def choose(folder: Path) -> str:
-            with patch.object(self.app.QFileDialog, "getExistingDirectory",
-                              lambda *_: str(folder)), \
-                    patch.object(self.app.QMessageBox, "warning") as warning:
-                screen._choose()
-            return warning.call_args.args[2] if warning.called else ""
         for folder in (self.home, Path(self.home.anchor), self.home / "Downloads",
                        self.home / "Downloads" / "Urlaub"):
-            self.assertIn("nur für die Fotos", choose(folder), folder)
+            self.assertIn("nur für die Fotos", self.choose(folder), folder)
         with patch.object(self.app.os, "access", lambda *_: False):
-            self.assertIn("nichts speichern", choose(good))
+            self.assertIn("nichts speichern", self.choose(good))
         self.assertEqual(screen.dest.text(), str(self.dest))
-        self.assertEqual(choose(good), "")
+        self.assertEqual(self.choose(good), "")
         self.assertEqual(screen.dest.text(), str(good))
         screen.suffix.setText("../Ma/ma: neu? ")
         self.press_yellow("Speichern")
@@ -1049,6 +1205,124 @@ class TestWindow(TempDirs):
         self.assertEqual(amount(1234, 0), "1.234 Fotos")
         self.assertEqual(self.app.readable(self.home / "Pictures" / "Fotos"),
                          "Bilder › Fotos")
+
+
+class RealDrive:
+    """A mounted disk image is an external drive as far as macOS can tell."""
+
+    DRIVE = Path("/Volumes/FB-TEST")
+
+    def make_drive(self, filesystem: str) -> None:
+        self.image = self.root / f"{filesystem}.dmg"
+        self._hdiutil("create", "-size", "64m", "-fs", filesystem,
+                      "-volname", self.DRIVE.name, str(self.image))
+        self.addCleanup(self.pull)
+        self.plug_in()
+
+    def plug_in(self, *options: str) -> None:
+        self._hdiutil("attach", *options, str(self.image))
+
+    def pull(self) -> None:
+        """Without ejecting it first."""
+        if os.path.ismount(self.DRIVE):
+            self._hdiutil("detach", "-force", str(self.DRIVE))
+
+    def _hdiutil(self, *args: str) -> None:
+        done = subprocess.run(["hdiutil", *args], capture_output=True, text=True,
+                              timeout=120)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+
+@unittest.skipUnless(sys.platform == "darwin", "needs a Mac")
+class TestDriveFormats(RealDrive, TempDirs):
+    """External drives usually come as exFAT, USB sticks as FAT32."""
+
+    @patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True)
+    def test_formats(self):
+        for filesystem in ("ExFAT", "MS-DOS FAT32", "APFS"):
+            with self.subTest(filesystem):
+                self.make_drive(filesystem)
+                self.dest = self.DRIVE / "Fotos"
+                folder = self.root / f"in {filesystem}"
+                names = ["IMG_1.HEIC", "IMG_2.JPG", "Übung ä.JPG", "Wo? 12:30 *.JPG"]
+                for i, name in enumerate(names):
+                    path = make(folder / name, jpeg(f"2026:03:{i + 1:02d} 10:00:00",
+                                                    name.encode()),
+                                datetime(2026, 3, i + 1, 10, 0, 1, 234567))
+                    path.chmod(0o600)
+                    # What Safari and Finder like to attach to a file.
+                    subprocess.run(["xattr", "-w", "com.apple.quarantine",
+                                    "0083;658;Safari;", str(path)], check=True)
+                os.chflags(folder / "IMG_2.JPG", stat.UF_HIDDEN)
+                source = sources.FolderSource.from_folder(folder)
+                with fb.Importer(self.dest, month_style="german", lazy=True) as importer:
+                    result = sources.transfer(source, source.items(), importer)
+                print(filesystem, result.failed, sorted(
+                    p.relative_to(self.DRIVE).as_posix() for p in self.dest.rglob("*")))
+                self.assertEqual((result.total, result.failed), (len(names), []))
+                before = self.tree()
+                self.pull()
+                self.plug_in()
+                # Everything is known, and nothing has to be read again for that.
+                with patch.object(fb, "compute_hash", side_effect=AssertionError), \
+                        fb.Importer(self.dest, lazy=True) as importer:
+                    self.assertEqual(sources.check(source, importer).new, [])
+                self.assertEqual(self.tree(), before)
+                self.pull()
+
+
+@unittest.skipUnless(sys.platform == "darwin", "needs a Mac")
+class TestDrive(RealDrive, WindowTests):
+
+    def setUp(self):
+        super().setUp()
+        self.make_drive("ExFAT")
+        self.dest = self.DRIVE / "Fotos"
+        self.app.save_settings({**self.app.defaults(), "dest": str(self.dest)})
+
+    def test_transfer_eject_and_plug_in_again(self):
+        self.photos(self.camera_roll, 3)
+        window = self.window()
+        window.start.phone.click()
+        self.wait_until("3 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("3 Fotos sind jetzt auf „FB-TEST“.")
+        with open(next(fb.walk_files(self.dest)), "rb"):    # somebody looks at it
+            self.press_yellow("Festplatte auswerfen")
+            self.wait_until("„FB-TEST“ wird noch benutzt")
+        self.press_yellow("Noch einmal versuchen")
+        self.wait_until("Festplatte jetzt abziehen")
+        self.assertFalse(os.path.ismount(self.DRIVE))
+        window.message.other.click()
+        window.start.phone.click()
+        self.wait_until("Die Festplatte „FB-TEST“ fehlt")
+        self.plug_in()                  # goes on by itself
+        self.wait_until("Alles schon auf „FB-TEST“")
+
+    def test_pulled_in_the_middle(self):
+        self.photos(self.camera_roll, 30)
+        window = self.window("delay=0.1")
+        window.start.phone.click()
+        self.wait_until("30 neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("Foto 15 von 30")
+        self.pull()
+        self.wait_until("Die Festplatte „FB-TEST“ fehlt")
+        self.plug_in()
+        self.wait_until("neue Fotos")
+        self.press_yellow("Jetzt übertragen")
+        self.wait_until("Fertig!")
+        self.assertEqual(len(self.tree()), 30)
+        self.assertFalse(list(self.dest.rglob("*.partial")))
+
+    def test_read_only(self):
+        self.pull()
+        self.plug_in("-readonly")
+        window = self.window()
+        window.start.phone.click()
+        self.wait_until("Auf „FB-TEST“ lässt sich nichts speichern")
+        window.show_settings()
+        self.assertIn("NTFS", self.choose(self.DRIVE))
 
 
 if __name__ == "__main__":

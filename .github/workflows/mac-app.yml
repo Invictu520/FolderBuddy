@@ -36,8 +36,9 @@ jobs:
         run: >
           python -X faulthandler -m unittest test_main test_app.TestDates
           test_app.TestSources test_app.TestIPhone test_app.TestImageCaptureCore
+          test_app.TestDriveFormats
       - name: Tests for the window
-        run: python -X faulthandler -m unittest -v test_app.TestWindow
+        run: python -X faulthandler -m unittest -v test_app.TestWindow test_app.TestDrive
         env:
           FOLDERBUDDY_SCREENSHOTS: screenshots
       - name: Try the finished app

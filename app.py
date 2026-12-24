@@ -58,7 +58,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QCheckBox,
 import main as fb
 import sources
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 log = fb.log
 
@@ -161,6 +161,11 @@ def save_settings(settings: dict) -> None:
     fb.save_settings(settings, data_folder() / "folderbuddy.ini")
 
 
+def is_set_up() -> bool:
+    """Has anybody said yet where the photos should go?"""
+    return (data_folder() / "folderbuddy.ini").is_file()
+
+
 def in_use_file() -> Path:
     """Holds the path of the photo folder once photos have been put there."""
     return data_folder() / "in-use.txt"
@@ -185,8 +190,9 @@ def renamed(dest: Path) -> Path | None:
     """The photo folder under its new name. In Finder it's enough to press
     Return and type something, so this happens to people."""
     found = [folder for folder in dest.parent.iterdir()
-             if folder.suffix.lower() not in fb.SKIPPED_FOLDERS
-             and (folder / fb.DEFAULT_CACHE_NAME).is_file()]
+             if not folder.name.startswith(".")
+             and folder.suffix.lower() not in fb.SKIPPED_FOLDERS
+             and os.path.isfile(folder / fb.DEFAULT_CACHE_NAME)]
     return found[0] if len(found) == 1 else None
 
 
@@ -210,15 +216,49 @@ def drive_of(path: Path) -> Path | None:
     """/Volumes/Backup for everything on an external drive, otherwise None."""
     parts = path.parts
     if sys.platform == "darwin" and len(parts) > 2 and parts[1] == "Volumes":
-        return Path(*parts[:3])
+        drive = Path(*parts[:3])
+        if not drive.is_symlink():      # "Macintosh HD" is a link to /
+            return drive
     return None
+
+
+def is_connected(drive: Path) -> bool:
+    """The folder alone doesn't mean anything: macOS creates it a moment before
+    the drive is ready, and sometimes leaves it behind."""
+    return os.path.ismount(drive)
+
+
+def is_read_only(drive: Path) -> bool:
+    """Macs can read drives with the Windows format NTFS, but not write to them."""
+    try:
+        return bool(os.statvfs(drive).f_flag & os.ST_RDONLY)
+    except (AttributeError, OSError):   # Windows doesn't have it
+        return False
+
+
+class StillInUse(Exception):
+    """The drive can't be ejected because some program has a file open."""
+
+
+def eject(drive: Path) -> None:
+    """Finish writing and let go of the drive, like "Auswerfen" in Finder."""
+    if not is_connected(drive):
+        return  # somebody was faster
+    try:
+        result = subprocess.run(["/usr/sbin/diskutil", "eject", str(drive)],
+                                capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as e:
+        raise StillInUse from e
+    if result.returncode != 0:
+        log.warning("Auswerfen: %s", (result.stdout + result.stderr).strip())
+        raise StillInUse
 
 
 def readable(path: Path) -> str:
     """Bilder › Fotos instead of /Users/anna/Pictures/Fotos."""
     drive = drive_of(path)
     if drive:
-        parts = list(path.parts[2:])
+        parts = [drive.name, *path.relative_to(drive).parts]
     else:
         try:
             parts = list(path.relative_to(Path.home()).parts)
@@ -802,10 +842,15 @@ class StartScreen(Screen):
         layout.addLayout(bottom)
 
     def show_destination(self, dest: Path) -> None:
-        text = f"Deine Fotos werden gesammelt in: {readable(dest)}"
+        drive = drive_of(dest)
+        text = (f"Die Festplatte „{drive.name}“ ist gerade nicht angeschlossen."
+                if drive and not is_connected(drive) else
+                f"Deine Fotos werden gesammelt in: {readable(dest)}")
         self.where.ensurePolished()
-        set_text(self.where, self.where.fontMetrics().elidedText(
-            text, Qt.TextElideMode.ElideMiddle, 640))
+        text = self.where.fontMetrics().elidedText(
+            text, Qt.TextElideMode.ElideMiddle, 640)
+        if text != self.where.accessibleName():
+            set_text(self.where, text)
 
 
 class SideBySide(Screen):
@@ -994,7 +1039,7 @@ class TransferScreen(Screen):
 
 
 class SettingsScreen(Screen):
-    """For whoever sets up the computer."""
+    """For whoever sets up the computer. Comes up by itself the first time."""
 
     STYLES = [("german", "03_März"), ("number", "03_March"), ("name", "March")]
 
@@ -1003,6 +1048,7 @@ class SettingsScreen(Screen):
         self.app = app
         self.dest = QLineEdit(readOnly=True)    # only real folders: see _choose
         self.dest.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.place = label("small")
         self.suffix = QLineEdit(maxLength=30)
         self.suffix.setPlaceholderText("leer lassen oder zum Beispiel Mama")
         self.months = QComboBox()
@@ -1019,24 +1065,26 @@ class SettingsScreen(Screen):
         form.addWidget(label("text", "Fotos sammeln in"), 0, 0)
         form.addWidget(self.dest, 0, 1)
         form.addWidget(button("other", "Ändern", self._choose), 0, 2)
-        form.addWidget(label("text", "Name am Jahresordner"), 1, 0)
-        form.addWidget(self.suffix, 1, 1, 1, 2)
-        form.addWidget(label("text", "Monatsordner"), 2, 0)
+        form.addWidget(self.place, 1, 1, 1, 2)
+        form.addWidget(label("text", "Name am Jahresordner"), 2, 0)
+        form.addWidget(self.suffix, 2, 1, 1, 2)
+        form.addWidget(label("text", "Monatsordner"), 3, 0)
         row = QHBoxLayout()
         row.setSpacing(20)
         self.months.setFixedWidth(150)
         row.addWidget(self.months)
         row.addWidget(self.example, 1)
-        form.addLayout(row, 2, 1, 1, 2)
-        form.addWidget(self.move_files, 3, 1, 1, 2)
+        form.addLayout(row, 3, 1, 1, 2)
+        form.addWidget(self.move_files, 4, 1, 1, 2)
         form.addWidget(label("small", "Vom iPhone wird immer nur kopiert, dort bleibt "
-                                      "alles, wie es ist."), 4, 1, 1, 2)
+                                      "alles, wie es ist."), 5, 1, 1, 2)
         form.setColumnMinimumWidth(0, 210)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(48, 40, 48, 34)
         layout.setSpacing(0)
-        layout.addWidget(label("title", "Einstellungen"))
+        self.title = label("title")
+        layout.addWidget(self.title)
         layout.addSpacing(24)
         layout.addLayout(form)
         layout.addStretch(1)
@@ -1046,7 +1094,8 @@ class SettingsScreen(Screen):
         bottom.setSpacing(14)
         self.next = button("next", "Speichern", self._save)
         bottom.addWidget(self.next)
-        bottom.addWidget(button("other", "Abbrechen", app.show_start))
+        self.cancel = button("other", "Abbrechen", app.show_start)
+        bottom.addWidget(self.cancel)
         bottom.addStretch(1)
         bottom.addWidget(button("quiet", "Protokoll anzeigen",
                                 lambda: fb.open_folder(log_folder())))
@@ -1057,6 +1106,8 @@ class SettingsScreen(Screen):
 
     def load(self) -> None:
         settings = self.app.settings
+        set_text(self.title, "Einstellungen" if is_set_up() else "Einmal einrichten")
+        self.cancel.setVisible(is_set_up())
         self.dest.setText(settings["dest"])
         self.suffix.setText(settings["year_suffix"])
         self.months.setCurrentIndex(max(0, self.months.findData(settings["month_style"])))
@@ -1068,6 +1119,12 @@ class SettingsScreen(Screen):
 
     def _update_example(self) -> None:
         now = datetime.now()
+        drive = drive_of(Path(self.dest.text()))
+        set_text(self.place,
+                 f"Das ist auf der Festplatte „{drive.name}“. Sie muss angeschlossen "
+                 "sein, wenn du Fotos überträgst." if drive else
+                 "Das ist auf diesem Mac. Für eine externe Festplatte schließ sie an "
+                 "und klick auf „Ändern“.")
         folder = (Path(self.dest.text())
                   / fb.year_folder_name(now.year, self._clean_suffix())
                   / fb.month_folder_name(now.month, self.months.currentData() or "german"))
@@ -1078,12 +1135,20 @@ class SettingsScreen(Screen):
         return re.sub(r'[/\\:*?"<>|]', "", self.suffix.text()).strip(" .")
 
     def _choose(self) -> None:
+        now = Path(self.dest.text())
         folder = QFileDialog.getExistingDirectory(
-            self, "Wohin mit den Fotos?", self.dest.text())
+            self, "Wohin mit den Fotos?",
+            str(next(p for p in (now, *now.parents) if p.is_dir())))
         if not folder:
             return
         chosen, downloads = Path(folder), Path.home() / "Downloads"
-        if (sources.is_too_much(chosen) or chosen == downloads
+        drive = drive_of(chosen)
+        if drive is not None and is_read_only(drive):
+            QMessageBox.warning(
+                self, "FolderBuddy",
+                f"Auf „{drive.name}“ kann der Mac nichts speichern. Meistens liegt das "
+                "am Windows-Format NTFS: Das kann ein Mac nur lesen.")
+        elif (sources.is_too_much(chosen) or chosen == downloads
                 or downloads in chosen.parents):
             # Everything in there would count as "already on the Mac".
             QMessageBox.warning(self, "FolderBuddy",
@@ -1092,7 +1157,8 @@ class SettingsScreen(Screen):
             QMessageBox.warning(self, "FolderBuddy",
                                 "In diesem Ordner darf FolderBuddy nichts speichern.")
         else:
-            self.dest.setText(folder)
+            # Everything else on the drive is none of our business.
+            self.dest.setText(str(chosen / "Fotos" if chosen == drive else chosen))
 
     def _save(self) -> None:
         self.app.settings = {
@@ -1123,6 +1189,7 @@ class Window(QMainWindow):
         self.came_from_downloads = False
         self.offered: tuple[list, bool] | None = None   # see phone_changed()
         self.preview_running = False
+        self.waiting_for: Path | None = None    # a drive that isn't plugged in
         self.idle = threading.Event()   # no transfer is touching any files
         self.idle.set()
         self.activity = None
@@ -1156,7 +1223,13 @@ class Window(QMainWindow):
             action.setShortcut(QKeySequence.StandardKey.Preferences)
             self.menuBar().addMenu("Ablage").addAction(action)
 
-        self.show_start()
+        self.drives = QTimer(self, interval=1500)
+        self.drives.timeout.connect(self.look_for_drive)
+        self.drives.start()
+        if is_set_up():
+            self.show_start()
+        else:
+            self.show_settings()
         self.phone.start()
 
     # ------------------------------------------------------------ navigation
@@ -1170,7 +1243,7 @@ class Window(QMainWindow):
             Qt.WidgetAttribute.WA_TransparentForMouseEvents, ignore)
 
     def go(self, screen: Screen) -> None:
-        self.offered = None
+        self.offered = self.waiting_for = None
         self.ignore_clicks(True)
         self.settle.start(QApplication.doubleClickInterval())
         self.screens.setCurrentWidget(screen)
@@ -1228,11 +1301,41 @@ class Window(QMainWindow):
         job = self.job + 1  # the one run() is about to start
         return lambda: self.job != job
 
-    def open_importer(self) -> fb.Importer:
+    # ------------------------------------------------- where the photos go
+
+    def place(self) -> str:
+        drive = drive_of(Path(self.settings["dest"]))
+        return f"auf „{drive.name}“" if drive else "auf dem Mac"
+
+    def look_for_drive(self) -> None:
+        """Plugging in the drive is enough, nobody has to press anything."""
+        if self.waiting_for is not None and is_connected(self.waiting_for):
+            self.waiting_for = None
+            self.last_step()
+        elif self.screens.currentWidget() is self.start:
+            self.start.show_destination(Path(self.settings["dest"]))
+
+    def eject(self) -> None:
+        drive = drive_of(Path(self.settings["dest"]))
+        self.last_step = self.eject
+        self.busy("Die Festplatte wird ausgeworfen")
+        self.run(lambda: eject(drive), lambda _: self.ejected(drive))
+
+    def ejected(self, drive: Path) -> None:
+        self.message.say("Festplatte jetzt abziehen",
+                         f"Deine Fotos sind sicher auf „{drive.name}“.", back=False,
+                         next=("FolderBuddy beenden", self.close),
+                         other=("Weitere Fotos übertragen", self.show_start))
+        self.go(self.message)
+
+    def check_destination(self) -> Path:
+        """Can photos be put there right now?"""
         dest = Path(self.settings["dest"]).expanduser()
         drive = drive_of(dest)
-        if drive is not None and not drive.is_dir():
+        if drive is not None and not is_connected(drive):
             raise sources.DestinationGone
+        if drive is not None and is_read_only(drive):
+            raise sources.DestinationReadOnly
         if not dest.is_dir() and was_in_use(dest):
             # Starting afresh would copy every single photo again.
             new = renamed(dest) if dest.parent.is_dir() else None
@@ -1243,10 +1346,13 @@ class Window(QMainWindow):
             self.settings["dest"] = str(dest)
             save_settings(self.settings)
             set_in_use(dest)
+        return dest
+
+    def open_importer(self) -> fb.Importer:
         importer = fb.Importer(
-            dest, year_suffix=self.settings["year_suffix"],
+            self.check_destination(), year_suffix=self.settings["year_suffix"],
             month_style=self.settings["month_style"], copy=self.settings["copy"],
-            log_file=log_folder() / "uebertragungen.csv")
+            log_file=log_folder() / "uebertragungen.csv", lazy=True)
         importer.open()
         return importer
 
@@ -1268,9 +1374,24 @@ class Window(QMainWindow):
         elif isinstance(error, sources.DestinationGone):
             name = f"Die Festplatte „{drive.name}“ fehlt" if drive else "Der Ordner fehlt"
             self.message.say(
-                name, "Deine Fotos werden darauf gesammelt. Schließ sie an und "
-                      "versuch es noch einmal." if drive else
+                name, "Deine Fotos werden darauf gesammelt. Schließ sie an, dann geht "
+                      "es von allein weiter." if drive else
                 f"{readable(dest)} ist nicht mehr da.", next=again)
+            self.go(self.message)
+            self.waiting_for = drive
+            return
+        elif isinstance(error, sources.DestinationReadOnly):
+            self.message.say(
+                f"Auf „{drive.name}“ lässt sich nichts speichern",
+                "Zieh die Festplatte ab und schließ sie noch einmal an.\n"
+                "Hilft das nicht, ist sie wahrscheinlich für Windows eingerichtet "
+                "(NTFS). Dann kann der Mac sie nur lesen.", next=again)
+        elif isinstance(error, StillInUse):
+            self.message.say(
+                f"„{drive.name}“ wird noch benutzt" if drive else "Das geht noch nicht",
+                "Schließ die Fotos und Fenster, die du von der Festplatte geöffnet "
+                "hast, und versuch es dann noch einmal.",
+                back=False, next=again, other=("Zurück zum Anfang", self.show_start))
         elif isinstance(error, sources.DestinationMoved):
             def start_over() -> None:
                 set_in_use(None)
@@ -1324,6 +1445,11 @@ class Window(QMainWindow):
     def show_phone(self) -> None:
         self.job += 1
         self.last_step = self.show_phone
+        try:
+            self.check_destination()    # now, not after minutes of reading the phone
+        except Exception as e:
+            self.failed(e)
+            return
         if not iphone.available():
             self.message.say("Das geht nur auf einem Mac",
                              "Kopier die Fotos hier zuerst in einen Ordner.",
@@ -1471,9 +1597,9 @@ class Window(QMainWindow):
         if check.new:
             known = ""
             if check.known:
-                known = ("Eins hast du schon auf dem Mac, das wird übersprungen."
+                known = (f"Eins hast du schon {self.place()}, das wird übersprungen."
                          if check.known == 1 else
-                         f"{number(check.known)} hast du schon auf dem Mac, "
+                         f"{number(check.known)} hast du schon {self.place()}, "
                          "die werden übersprungen.")
             stays = ("Auf dem iPhone bleibt alles, wie es ist." if source.is_phone
                      else "" if getattr(source, "keep_originals", True)
@@ -1484,9 +1610,8 @@ class Window(QMainWindow):
                 small=self.phone_note(source), image=image,
                 next=("Jetzt übertragen", lambda: self.begin(source, check)))
         elif check.known:
-            say("Alles schon auf dem Mac", "Hier sind keine neuen Fotos dabei.",
-                small=self.phone_note(source), image=image,
-                next=("Fotos ansehen", lambda: self.open_photos([])))
+            say(f"Alles schon {self.place()}", "Hier sind keine neuen Fotos dabei.",
+                small=self.phone_note(source), image=image, **self.last_buttons([]))
         elif source.is_phone:
             say("Das iPhone zeigt keine Fotos",
                 "Entsperr es, zieh das Kabel ab und steck es noch einmal ein.",
@@ -1596,12 +1721,16 @@ class Window(QMainWindow):
     def update_transfer_hint(self) -> None:
         if not self.transferring:
             return
-        if not self.source.is_phone:
-            text = "Das läuft von allein. Lass das Fenster einfach offen."
-        elif self.phone.state == iphone.LOCKED:
+        on_drive = drive_of(Path(self.settings["dest"])) is not None
+        if self.source.is_phone and self.phone.state == iphone.LOCKED:
             text = "Entsperr bitte dein iPhone, dann geht es weiter."
+        elif self.source.is_phone:
+            text = ("Lass iPhone und Festplatte angeschlossen, bis alles übertragen ist."
+                    if on_drive else "Lass das Kabel stecken, bis alles übertragen ist.")
         else:
-            text = "Lass das Kabel stecken, bis alles übertragen ist."
+            text = ("Lass die Festplatte angeschlossen, bis alles übertragen ist."
+                    if on_drive else
+                    "Das läuft von allein. Lass das Fenster einfach offen.")
         set_text(self.transfer.hint, text)
 
     def cancel_transfer(self) -> None:
@@ -1623,12 +1752,13 @@ class Window(QMainWindow):
         is_one = result.total == 1
         view = ("Fotos ansehen", lambda: self.open_photos(result.folders))
         more = ("Weitere Fotos übertragen", self.show_start)
+        place = self.place()
         say = self.message.say
         if result.ended in ("unplugged", "stuck"):
             unplugged = result.ended == "unplugged"
             say("Das iPhone ist nicht mehr verbunden" if unplugged
                 else "Das iPhone antwortet nicht mehr",
-                (f"{arrived} {'ist' if is_one else 'sind'} schon sicher auf dem Mac. "
+                (f"{arrived} {'ist' if is_one else 'sind'} schon sicher {place}. "
                  if result.total else "")
                 + ("" if unplugged else "Zieh das Kabel ab und entsperr das iPhone. ")
                 + "Steck das Kabel wieder ein, dann geht es mit dem Rest weiter.",
@@ -1637,7 +1767,7 @@ class Window(QMainWindow):
                 else ("Zurück zum Anfang", self.show_start))
         elif result.ended == "cancelled":
             say("Abgebrochen",
-                (f"{arrived} {'ist' if is_one else 'sind'} schon auf dem Mac. "
+                (f"{arrived} {'ist' if is_one else 'sind'} schon {place}. "
                  if result.total else "")
                 + "Den Rest kannst du jederzeit nachholen.",
                 photos=photos, back=False,
@@ -1646,7 +1776,7 @@ class Window(QMainWindow):
         elif result.failed:
             many = len(result.failed)
             say("Fast alles hat geklappt" if result.total else "Das hat nicht geklappt",
-                (f"{arrived} {'ist' if is_one else 'sind'} auf dem Mac. "
+                (f"{arrived} {'ist' if is_one else 'sind'} {place}. "
                  if result.total else "")
                 + ("Eine Datei ließ" if many == 1 else f"{number(many)} Dateien ließen")
                 + " sich nicht übertragen.",
@@ -1656,23 +1786,34 @@ class Window(QMainWindow):
                 next=("Noch einmal versuchen", self.last_step),
                 other=view if result.total else more)
         elif not result.total:
-            say("Alles schon auf dem Mac", "Es waren keine neuen Fotos dabei.",
-                small=self.phone_note(self.source), back=False, next=view, other=more)
+            self.came_from_downloads = False    # "Zurück" leads to the start now
+            say(f"Alles schon {place}", "Es waren keine neuen Fotos dabei.",
+                small=self.phone_note(self.source),
+                **{"back": False, "other": more, **self.last_buttons([])})
         else:
-            drive = drive_of(Path(self.settings["dest"]))
+            self.came_from_downloads = False
             unplug = ""
-            if drive is not None:
-                unplug = (f"\nWirf „{drive.name}“ im Finder aus, bevor du die "
-                          "Festplatte abziehst.")
+            if drive_of(Path(self.settings["dest"])) is not None:
+                unplug = ("\nDas iPhone kannst du jetzt abziehen, die Festplatte erst "
+                          "nach dem Auswerfen." if self.source.is_phone else
+                          "\nWirf die Festplatte aus, bevor du sie abziehst.")
             elif self.source.is_phone:
                 unplug = "\nDas Kabel kannst du jetzt abziehen."
             say("Fertig!",
-                f"{arrived} {'ist' if is_one else 'sind'} jetzt "
-                + (f"auf „{drive.name}“." if drive else "auf dem Mac.") + unplug,
-                small=self.phone_note(self.source),
-                photos=photos, back=False, next=view, other=more)
+                f"{arrived} {'ist' if is_one else 'sind'} jetzt {place}." + unplug,
+                small=self.phone_note(self.source), photos=photos,
+                **{"back": False, "other": more, **self.last_buttons(result.folders)})
         self.go(self.message)
         QApplication.alert(self)
+
+    def last_buttons(self, folders: list[Path]) -> dict:
+        """What to do when everything is there. A drive has to be ejected; that
+        is what people forget, so it's the yellow button."""
+        view = ("Fotos ansehen", lambda: self.open_photos(folders))
+        if drive_of(Path(self.settings["dest"])) is None:
+            return {"next": view}
+        return {"next": ("Festplatte auswerfen", self.eject), "other": view,
+                "back": True}
 
     def open_photos(self, folders: list[Path]) -> None:
         """Straight to the month if everything went there, otherwise one up."""
@@ -1686,7 +1827,7 @@ class Window(QMainWindow):
         if self.transferring:
             box = QMessageBox(self)
             box.setText("Es werden noch Fotos übertragen.")
-            box.setInformativeText("Was schon auf dem Mac ist, bleibt dort.")
+            box.setInformativeText(f"Was schon {self.place()} ist, bleibt dort.")
             stay = box.addButton("Weiter übertragen", QMessageBox.ButtonRole.RejectRole)
             box.addButton("Beenden", QMessageBox.ButtonRole.DestructiveRole)
             box.setDefaultButton(stay)

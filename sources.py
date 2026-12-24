@@ -17,6 +17,7 @@ import re
 import shutil
 import tempfile
 import time
+import unicodedata
 import zipfile
 import zlib
 from collections import defaultdict
@@ -49,6 +50,10 @@ class NotEnoughSpace(Exception):
 
 class DestinationGone(Exception):
     """The destination drive isn't there (any more)."""
+
+
+class DestinationReadOnly(Exception):
+    """The destination drive can only be read, e.g. because it uses NTFS."""
 
 
 class DestinationMoved(Exception):
@@ -105,8 +110,8 @@ class FolderSource:
                     cancelled: Callable[[], bool] | None = None, **kwargs
                     ) -> "FolderSource":
         if folder.suffix.lower() == ".photoslibrary":
-            raise BadSource("Das ist die Mediathek der App „Fotos“. Was darin ist, "
-                            "hast du schon auf dem Mac.")
+            raise BadSource("Das ist die Mediathek der App „Fotos“. Exportiere die "
+                            "Fotos dort in einen Ordner und such dann diesen aus.")
         if folder.suffix.lower() in fb.SKIPPED_FOLDERS:
             raise BadSource("Das ist kein Ordner mit Fotos.")
         if is_too_much(folder):
@@ -315,9 +320,13 @@ def check(source: Source, importer: fb.Importer,
     an iPhone have no padding, there name and size are enough, and nothing has
     to come over the cable just to be compared.
     """
+    def plain(name: str) -> str:
+        # Some drives return "ä" as "a" plus two dots.
+        return unicodedata.normalize("NFC", name).lower()
+
     there: dict[tuple[str, int], list[str]] = defaultdict(list)
     for rel, entry in importer.cache.entries.items():
-        name = os.path.basename(rel).lower()
+        name = plain(os.path.basename(rel))
         there[name, entry.size].append(rel)
         # IMG_0001_1.HEIC may be an IMG_0001.HEIC that got a new name because
         # another one was there already.
@@ -326,7 +335,7 @@ def check(source: Source, importer: fb.Importer,
             there[original, entry.size].append(rel)
 
     def is_there(item: Item) -> bool:
-        candidates = there.get((item.name.lower(), item.size), [])
+        candidates = there.get((plain(item.name), item.size), [])
         if source.is_phone:
             return bool(candidates)
         if item.mtime is not None and any(

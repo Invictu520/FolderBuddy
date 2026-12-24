@@ -292,7 +292,7 @@ def walk_files(root: Path) -> Iterator[Path]:
             if name.startswith("."):
                 continue
             path = Path(folder, name)
-            if path.is_file():
+            if os.path.isfile(path):  # unlike Path.is_file(), never raises
                 yield path
 
 
@@ -330,6 +330,10 @@ class HashCache:
     Also maintains an in-memory `size -> {sha1, ...}` index for the size
     prefilter — a source file whose size doesn't appear here can't be a
     duplicate of anything we already have, so we don't bother hashing it.
+
+    With `reconcile(lazy=True)` the same goes for the destination: a file there
+    is only hashed once somebody asks for its size. That makes the first look
+    at a drive full of photos a matter of seconds instead of half an hour.
     """
 
     def __init__(self, dest_root: Path, cache_path: Path):
@@ -337,6 +341,7 @@ class HashCache:
         self.cache_path = cache_path
         self.entries: dict[str, CacheEntry] = {}
         self._size_index: dict[int, set[str]] = {}
+        self._unread: dict[int, list[str]] = {}  # size -> files without a sha1
         self._dirty = False
 
     @classmethod
@@ -360,7 +365,8 @@ class HashCache:
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.cache_path.with_suffix(self.cache_path.suffix + ".tmp")
         with tmp.open("w", encoding="utf-8") as f:
-            json.dump({rel: asdict(e) for rel, e in self.entries.items()}, f)
+            json.dump({rel: asdict(e) for rel, e in self.entries.items()
+                       if e.sha1}, f)
         os.replace(tmp, self.cache_path)
         self._dirty = False
         log.debug("Saved %d cache entries to %s",
@@ -369,10 +375,22 @@ class HashCache:
     def rebuild_size_index(self) -> None:
         self._size_index.clear()
         for e in self.entries.values():
-            self._size_index.setdefault(e.size, set()).add(e.sha1)
+            if e.sha1:
+                self._size_index.setdefault(e.size, set()).add(e.sha1)
 
     def hashes_for_size(self, size: int) -> set[str]:
+        for rel in self._unread.pop(size, ()):
+            entry = self.entries.get(rel)
+            if entry is not None:
+                self._hash(rel, entry.size, entry.mtime)
         return self._size_index.get(size, set())
+
+    def _hash(self, rel: str, size: int, mtime: float) -> None:
+        full = self.dest_root / rel
+        try:
+            self.add(rel, size, mtime, compute_hash(full))
+        except OSError as e:
+            log.warning("Konnte %s nicht lesen: %s", full, e)
 
     def add(self, rel_path: str, size: int, mtime: float, sha1: str) -> None:
         self.entries[rel_path] = CacheEntry(size=size, mtime=mtime, sha1=sha1)
@@ -385,7 +403,7 @@ class HashCache:
             self._dirty = True
 
     def reconcile(self, supported_exts: set[str], no_progress: bool = False,
-                  progress: ProgressFn | None = None) -> None:
+                  progress: ProgressFn | None = None, lazy: bool = False) -> None:
         log.info("Durchsuche Zielordner: %s", self.dest_root)
         if progress:
             progress("Zielordner wird durchsucht…", 0, 0)
@@ -426,6 +444,17 @@ class HashCache:
             self.rebuild_size_index()
             return
 
+        if lazy:
+            for rel in to_hash:
+                self.discard_path(rel)  # what we knew is out of date
+                size, mtime = on_disk[rel]
+                self.entries[rel] = CacheEntry(size, mtime, "")
+                self._unread.setdefault(size, []).append(rel)
+            log.info("%d Dateien im Zielordner, %d davon noch nicht eingelesen.",
+                     len(self.entries), len(to_hash))
+            self.rebuild_size_index()
+            return
+
         log.info("Lese %d neue/geänderte Dateien im Zielordner ein…", len(to_hash))
         for i, rel in enumerate(tqdm(to_hash, desc="Indexing destination",
                                      unit="file",
@@ -433,13 +462,7 @@ class HashCache:
             if progress:
                 progress("Zielordner wird eingelesen (nur beim ersten Mal langsam)…",
                          i, len(to_hash))
-            full = self.dest_root / rel
-            try:
-                sha1 = compute_hash(full)
-                size, mtime = on_disk[rel]
-                self.add(rel, size, mtime, sha1)
-            except OSError as e:
-                log.warning("Konnte %s nicht lesen: %s", full, e)
+            self._hash(rel, *on_disk[rel])
 
         self.rebuild_size_index()
         log.info("Zielordner eingelesen: %d Dateien.", len(self.entries))
@@ -716,6 +739,21 @@ class Cancelled(Exception):
     """The user pressed "Abbrechen"."""
 
 
+def _copy_dates(src: Path, dst: Path) -> None:
+    """Dates and permissions, as far as the destination knows them. Drives with
+    a Windows format (exFAT, FAT32) don't know everything a Mac wants to store
+    there; that's no reason to do without the photo."""
+    try:
+        shutil.copystat(src, dst)
+    except OSError as e:
+        log.debug("Nicht alle Angaben übernommen für %s: %s", dst, e)
+        try:
+            stat = src.stat()
+            os.utime(dst, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        except OSError as e:
+            log.warning("Dateidatum nicht übernommen für %s: %s", dst, e)
+
+
 def safe_transfer(src: Path, dst: Path, copy: bool,
                   expected_hash: str | None = None,
                   on_bytes: Callable[[int], None] | None = None,
@@ -753,7 +791,7 @@ def safe_transfer(src: Path, dst: Path, copy: bool,
                 h.update(buf)
                 if on_bytes is not None:
                     on_bytes(len(buf))
-        shutil.copystat(src, partial)
+        _copy_dates(src, partial)
         sha1 = h.hexdigest()
         if expected_hash is not None and sha1 != expected_hash:
             raise IOError(f"Hash mismatch after copy: {sha1} != {expected_hash}")
@@ -892,6 +930,10 @@ def format_summary(stats: Stats) -> str:
     return "\n".join(lines)
 
 
+class DestinationLost(OSError):
+    """The destination disappeared, usually because its drive was unplugged."""
+
+
 class Importer:
     """Sorts files into one destination folder.
 
@@ -908,8 +950,10 @@ class Importer:
                  month_style: str = "name", copy: bool = False,
                  dry_run: bool = False, log_file: Path | str | None = None,
                  cache_file: Path | str | None = None, no_cache: bool = False,
+                 lazy: bool = False,
                  quiet: bool = True, progress: ProgressFn | None = None):
         self.dest = Path(dest).expanduser()
+        self.lazy = lazy            # see HashCache
         self.year_suffix = year_suffix
         self.month_style = month_style
         self.copy = copy
@@ -944,7 +988,7 @@ class Importer:
         if not self.no_cache:
             self.cache = HashCache.load(self.dest, self.cache_path)
         self.cache.reconcile(SUPPORTED_EXTENSIONS, no_progress=self.quiet,
-                             progress=self.progress)
+                             progress=self.progress, lazy=self.lazy)
 
     def close(self) -> None:
         if self._log_file is not None:
@@ -996,6 +1040,9 @@ class Importer:
                                      disable=self.quiet)):
             if cancelled is not None and cancelled():
                 raise Cancelled
+            if not self.dry_run and not os.path.isdir(self.dest):
+                # Going on could create the folder again, on the wrong disk.
+                raise DestinationLost(f"Der Zielordner ist nicht mehr da: {self.dest}")
             if self.progress:
                 self.progress("Vorschau wird erstellt…" if self.dry_run
                               else "Dateien werden übertragen…", i, len(files))
@@ -1123,6 +1170,9 @@ def transfer(args: argparse.Namespace) -> int:
     except ExiftoolMissing as e:
         log.error("%s", e)
         return 2
+    except DestinationLost as e:
+        log.error("%s", e)
+        return 1
 
     print()
     print(format_summary(stats))
