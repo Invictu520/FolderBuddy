@@ -1213,8 +1213,8 @@ class RealDrive:
     DRIVE = Path("/Volumes/FB-TEST")
 
     def make_drive(self, filesystem: str) -> None:
-        self.image = self.root / f"{filesystem}.dmg"
-        self._hdiutil("create", "-size", "64m", "-fs", filesystem,
+        self.image = self.root / f"{filesystem}.sparseimage"    # takes no space
+        self._hdiutil("create", "-type", "SPARSE", "-size", "2g", "-fs", filesystem,
                       "-volname", self.DRIVE.name, str(self.image))
         self.addCleanup(self.pull)
         self.plug_in()
@@ -1257,8 +1257,9 @@ class TestDriveFormats(RealDrive, TempDirs):
                 source = sources.FolderSource.from_folder(folder)
                 with fb.Importer(self.dest, month_style="german", lazy=True) as importer:
                     result = sources.transfer(source, source.items(), importer)
-                print(filesystem, result.failed, sorted(
-                    p.relative_to(self.DRIVE).as_posix() for p in self.dest.rglob("*")))
+                print(f"\n{filesystem}: failed {result.failed}", *sorted(
+                    p.relative_to(self.dest).as_posix() for p in self.dest.rglob("*")
+                    if p.is_file()), sep="\n    ", flush=True)
                 self.assertEqual((result.total, result.failed), (len(names), []))
                 before = self.tree()
                 self.pull()
