@@ -23,7 +23,7 @@ import system_windows as windows  # noqa: E402
 from test_app import WindowTests, jpeg, make  # noqa: E402
 from test_windows import memory_card  # noqa: E402
 
-SHARED = Path(r"\\host.lan\Data")
+SHARED = Path(os.environ.get("SHARED", r"\\host.lan\Data"))
 PHONE = {Path(name): (size, when, sha1) for name, (size, when, sha1) in
          json.loads((SHARED / "phone.json").read_text("utf-8")).items()}
 
@@ -233,6 +233,19 @@ class TestCardAndDrive(RealThings):
 
 class TestInstalled(unittest.TestCase):
     """The installer, and the app that comes out of it."""
+
+    def test_virus_scanner(self):
+        """Defender sometimes takes apps made with PyInstaller for something bad."""
+        scanner = Path(os.environ["ProgramFiles"], "Windows Defender", "MpCmdRun.exe")
+        if not scanner.exists():
+            self.skipTest("no Defender here")
+        for arguments in (["-SignatureUpdate"],
+                          ["-Scan", "-ScanType", "3", "-DisableRemediation",
+                           "-File", r"C:\OEM\FolderBuddy-Setup.exe"]):
+            done = subprocess.run([scanner, *arguments], capture_output=True, text=True,
+                                  timeout=900)
+            print(arguments[0], done.returncode, done.stdout.strip()[-600:], flush=True)
+        self.assertNotEqual(done.returncode, 2, "Defender doesn't like the installer")
 
     def test_installed_app(self):
         setup = subprocess.run([r"C:\OEM\FolderBuddy-Setup.exe", "/VERYSILENT",

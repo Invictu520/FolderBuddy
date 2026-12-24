@@ -428,7 +428,6 @@ def icon():
     big = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     k = 4
     mask = Image.new("L", (size * k, size * k), 0)
-    off = (size - inner) / 2
     n = 5.0  # a superellipse comes close to Apple's corner shape
     pts = []
     for i in range(1440):

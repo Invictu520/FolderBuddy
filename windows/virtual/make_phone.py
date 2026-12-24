@@ -1,6 +1,6 @@
 """Fills a folder with what is on an Android phone, for try_phone.sh.
 
-    python3 windows/make_phone.py FOLDER LIST.json
+    python3 windows/virtual/make_phone.py FOLDER LIST.json
 
 The list says what every file has to be like when it has arrived.
 """
@@ -12,7 +12,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from test_app import jpeg, make, movie  # noqa: E402
 

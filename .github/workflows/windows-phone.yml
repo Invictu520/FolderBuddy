@@ -1,0 +1,62 @@
+# Tries out the app for Windows with a phone, a memory card and an external drive that
+# can be plugged in and pulled. GitHub's own Windows has none of these, so a whole
+# Windows 11 gets installed in a virtual machine first. That takes half an hour or
+# more: only when the message of the commit says [phone], or by hand under Actions.
+name: Windows app with a phone
+
+on:
+  push:
+    branches: [main, mac-app]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[phone]')
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - run: windows/build.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FolderBuddy-Windows
+          path: dist/FolderBuddy-Setup.exe
+  phone:
+    name: Try it with a phone
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: FolderBuddy-Windows
+          path: dist
+      - name: Make room for Windows
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+              /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          sudo chmod 666 /dev/kvm
+          df -h / /mnt
+          # Some of these machines have a second, bigger disk.
+          if [ "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail / | tail -1)" ]
+          then place=/mnt/phone; else place=$RUNNER_TEMP/phone; fi
+          sudo mkdir -p "$place"
+          sudo chown "$USER" "$place"
+          echo "WORK=$place" >> "$GITHUB_ENV"
+      - run: bash windows/virtual/try_phone.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-phone
+          path: ${{ env.WORK }}/shared/*.jpg

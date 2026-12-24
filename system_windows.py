@@ -10,6 +10,7 @@ otherwise the photos might end up on the memory card.
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import tempfile
@@ -325,7 +326,8 @@ def _node(root: Path) -> int | None:
 
 
 def eject(root: Path) -> None:
-    """"Hardware sicher entfernen". Raises OSError if a program still uses it."""
+    """"Hardware sicher entfernen": when this returns, everything is on the drive.
+    Raises OSError if a program still uses it."""
     if Path(os.getcwd()).anchor == root.anchor:
         os.chdir(tempfile.gettempdir())
     bus, medium_comes_out = _connection(root)
@@ -333,9 +335,11 @@ def eject(root: Path) -> None:
         # Only the card. Ejecting the reader would switch it off until the next
         # start if it's built in.
         with _Handle(_device(root), 0xC0000000) as handle:      # read and write
-            handle.control(0x90018)         # FSCTL_LOCK_VOLUME
+            handle.control(0x90018)         # FSCTL_LOCK_VOLUME: not if it's in use
             handle.control(0x90020)         # FSCTL_DISMOUNT_VOLUME
-            handle.control(0x2D4808)        # IOCTL_STORAGE_EJECT_MEDIA
+            # Everything is written. Some keep their letter all the same.
+            with contextlib.suppress(OSError):
+                handle.control(0x2D4808)    # IOCTL_STORAGE_EJECT_MEDIA
         return
     cfgmgr32 = _library(
         "cfgmgr32",
@@ -351,13 +355,10 @@ def eject(root: Path) -> None:
         raise OSError(f"Code {code}, Grund {reason.value}: {who.value}")
 
 
-def wait_until_gone(root: Path, seconds: float = 5) -> bool:
+def wait_until_gone(root: Path, seconds: float = 5) -> None:
     end = time.monotonic() + seconds
-    while is_connected(root):
-        if time.monotonic() > end:
-            return False
+    while is_connected(root) and time.monotonic() < end:
         time.sleep(.1)
-    return True
 
 
 # ---------------------------------------------------------------------------

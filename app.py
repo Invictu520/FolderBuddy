@@ -356,15 +356,13 @@ def eject(drive: Path) -> None:
         try:
             if os.name == "nt":
                 windows.eject(drive)
-                if windows.wait_until_gone(drive):
-                    return
-                problem = "Das Laufwerk ist immer noch da."
-            else:
-                result = subprocess.run(["/usr/sbin/diskutil", "eject", str(drive)],
-                                        capture_output=True, text=True, timeout=120)
-                if result.returncode == 0:
-                    return
-                problem = (result.stdout + result.stderr).strip()
+                windows.wait_until_gone(drive)
+                return
+            result = subprocess.run(["/usr/sbin/diskutil", "eject", str(drive)],
+                                    capture_output=True, text=True, timeout=120)
+            if result.returncode == 0:
+                return
+            problem = (result.stdout + result.stderr).strip()
         except subprocess.TimeoutExpired as e:
             raise StillInUse from e
         except OSError as e:

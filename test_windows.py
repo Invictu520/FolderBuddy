@@ -9,7 +9,6 @@ drives are disk images there, which are external drives as far as Windows can te
 import contextlib
 import ctypes
 import os
-import shutil
 import struct
 import subprocess
 import sys
@@ -576,7 +575,7 @@ class Drive:
     administrator, which the user on GitHub's machines is."""
 
     def __init__(self, test: unittest.TestCase, letter: str, label: str,
-                 filesystem: str = "exfat", megabytes: int = 400):
+                 filesystem: str = "exfat", megabytes: int = 2000):
         self.image = Path(os.path.realpath(test.root), f"{label} {time.monotonic_ns()}.vhdx")
         self.root = Path(f"{letter}:\\")
         test.addCleanup(self.pull)
@@ -706,7 +705,10 @@ class TestDrivesOnWindows(TempDirs):
         self.assertTrue(windows.is_connected(drive.root))
         os.chdir(drive.root)                    # must not be a reason either
         windows.eject(drive.root)
-        self.assertTrue(windows.wait_until_gone(drive.root))
+        # A disk image stays until it's detached. Real drives are in test_phone.py.
+        drive.pull()
+        windows.wait_until_gone(drive.root)
+        self.assertFalse(windows.is_connected(drive.root))
 
     def test_cards(self):
         for folder in ("DCIM/100MSDCF", "PRIVATE/M4ROOT/CLIP", "MP_ROOT", "M4ROOT"):
@@ -747,7 +749,7 @@ class TestDrivesOnWindows(TempDirs):
     @patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True)
     def test_pulling_the_drive_never_loses_a_photo(self):
         """"Verschieben" deletes the original: only once the copy is safe."""
-        drive = Drive(self, "R", "Backup", megabytes=2000)
+        drive = Drive(self, "R", "Backup")
         for delay in (.05, .2, .4, .8, None):
             self.dest = drive.root / f"Fotos {delay}"
             folder, photos = self.root / f"in {delay}", {}
@@ -898,6 +900,7 @@ class TestWindowOnDrives(WindowTests):
             self.wait_until("„Backup (R:)“ wird noch benutzt")
         self.press_yellow("Noch einmal versuchen")
         self.wait_until("Festplatte jetzt abziehen")
+        self.drive.pull()
         window.message.other.click()
         self.wait_until("Die Festplatte „Backup“ ist gerade nicht angeschlossen.")
         # A memory card comes first and gets the letter.

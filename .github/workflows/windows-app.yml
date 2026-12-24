@@ -37,6 +37,7 @@ jobs:
           test_windows.TestCards test_windows.TestDrivesOnWindows
           test_windows.TestWindowsItself
       - name: Tests for the window
+        if: always()
         run: >
           python -X faulthandler -m unittest -v test_windows.TestWindowsLook
           test_windows.TestWindowOnDrives test_app.TestWindow
