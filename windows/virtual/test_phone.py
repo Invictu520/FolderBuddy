@@ -55,19 +55,17 @@ def powershell(command: str) -> str:
     return done.stdout.strip()
 
 
-def format_new_drive(label: str) -> Path:
-    """The blank drive that has just been plugged in."""
-    for _ in range(60):
-        letter = powershell(
-            "Get-Disk | Where-Object PartitionStyle -eq RAW | "
-            "Initialize-Disk -PartitionStyle MBR -PassThru -ErrorAction SilentlyContinue | "
-            "New-Partition -AssignDriveLetter -UseMaximumSize | "
-            f"Format-Volume -FileSystem exFAT -NewFileSystemLabel {label} -Confirm:$false | "
-            "Select-Object -ExpandProperty DriveLetter")
-        if letter:
-            return Path(f"{letter[-1]}:\\")
-        time.sleep(1)
-    raise AssertionError("no new drive")
+def new_drive(what: str, label: str) -> Path:
+    """Plug it in, and wait until Windows has given it a letter."""
+    ask(f"plug {what}")
+    end = time.monotonic() + 120
+    while time.monotonic() < end:
+        for drive in windows.drives():
+            if (volume := windows.volume(drive)) and volume.label == label:
+                return drive
+        time.sleep(.2)
+    raise AssertionError(f"{label} doesn't show up: "
+                         + powershell("Get-Disk; Get-Volume | Format-Table"))
 
 
 class RealThings(WindowTests):
@@ -177,16 +175,14 @@ class TestPhone(RealThings):
 class TestCardAndDrive(RealThings):
 
     def test_card_and_drive(self):
-        ask("plug card")
-        card = format_new_drive("KARTE")
+        card = new_drive("card", "KARTE")
         memory_card(card)
         self.photos(card / "DCIM" / "101MSDCF", 25)
         for i in range(30):
             make(card / "DCIM" / "102MSDCF" / f"DSC1{i:04}.ARW",
                  jpeg("2026:10:03 10:00:00", os.urandom(8_000_000 + i)),
                  datetime(2026, 10, 3, 10, 0, i))
-        ask("plug disk")
-        disk = format_new_drive("Backup")
+        disk = new_drive("disk", "Backup")
         print("card", card, windows._connection(card), "disk", disk,
               windows._connection(disk), windows.name_of(disk), flush=True)
         self.assertTrue(windows.is_external(card) and windows.is_external(disk))

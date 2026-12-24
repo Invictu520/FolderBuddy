@@ -34,7 +34,18 @@ curl -fsSL "https://registry.npmjs.org/exiftool-vendored.exe/-/exiftool-vendored
 
 echo "== The phone"
 QT_QPA_PLATFORM=offscreen python3 $here/make_phone.py "$work/phone" "$work/shared/phone.json"
-truncate -s 8G "$work/images/card.img" "$work/images/disk.img"
+
+echo "== The memory card and the drive"
+sudo apt-get install -y -qq exfatprogs > /dev/null
+for disk in "card KARTE" "disk Backup"; do
+    read -r name label <<< "$disk"
+    truncate -s 8G "$work/images/$name.img"
+    echo 'type=7' | sfdisk -q "$work/images/$name.img"
+    # The partition begins after 2048 sectors.
+    loop=$(sudo losetup --offset 1048576 --find --show "$work/images/$name.img")
+    sudo mkfs.exfat -L "$label" "$loop" > /dev/null
+    sudo losetup -d "$loop"
+done
 
 # Where hand.py can be reached from the virtual machine
 gateway=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
