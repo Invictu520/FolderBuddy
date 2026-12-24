@@ -21,7 +21,7 @@ It **skips duplicates** anywhere in the destination tree (so manually curated fo
 
 ## 🍎 The simple Mac app
 
-For people who want their photos on the Mac and nothing else. Two choices (iPhone or folder), one yellow button that is always the next step, German texts.
+For people who want their photos on the Mac or on an external drive, and nothing else. Two choices (iPhone or folder), one yellow button that is always the next step, German texts.
 
 - **iPhone on the cable**, no detour through a folder. Only new photos are copied, nothing on the phone is ever changed.
 - **Downloads from the cloud:** finds folders, ZIP files and loose photos in *Downloads* by itself and shows what's new. Any other folder can be picked or dropped into the window.
