@@ -321,6 +321,23 @@ class TestSources(TempDirs):
             self.assertFalse(self.dest.exists())
             self.assertLess(max(seen), 28)
 
+    def test_photo_gets_its_name_when_it_is_written(self):
+        src = make(self.root / "a.jpg", b"x" * 3_000_000)
+        target = self.dest / "a.jpg"
+
+        def pull_the_cable(f):
+            f.flush()
+            self.assertEqual(os.fstat(f.fileno()).st_size, 3_000_000)
+            self.assertFalse(target.exists())
+            raise OSError(6, "Device not configured")
+        with patch.object(fb, "_wait_until_written", pull_the_cable), \
+                self.assertRaises(OSError):
+            fb.safe_transfer(src, target, copy=False, careful=True)
+        self.assertTrue(src.exists())
+        self.assertFalse(target.exists())
+        fb.safe_transfer(src, target, copy=False, careful=True)     # for real
+        self.assertEqual(target.stat().st_size, 3_000_000)
+
     def test_disk_full_is_noticed_before_anything_is_copied(self):
         make(self.root / "in" / "a.jpg", b"x" * 100)
         source = sources.FolderSource.from_folder(self.root / "in")
@@ -1082,6 +1099,23 @@ class TestWindow(WindowTests):
         self.assertEqual([b.text() for b in self.check_yellow()],
                          ["Festplatte auswerfen"])
 
+    def test_drive_pulled_right_after_the_last_photo(self):
+        """It may not have been written to the end by then."""
+        drive = self.pretend_drives()
+        self.app.save_settings({**self.app.defaults(), "dest": str(drive / "Fotos")})
+        self.photos(self.root / "in", 2)
+        window = self.window()
+        window.use_paths([self.root / "in"])
+        self.wait_until("2 neue Fotos")
+        unplugged = drive.with_name(".unplugged")
+        with patch.object(self.app.os, "sync", lambda: drive.rename(unplugged)), \
+                patch.object(fb, "_wait_until_written") as wait:
+            self.press_yellow("Jetzt übertragen")
+            self.wait_until("Die Festplatte „Backup“ fehlt")
+        self.assertEqual(wait.call_count, 2)
+        unplugged.rename(drive)
+        self.wait_until("Alles schon auf „Backup“")
+
     def test_ejecting(self):
         drive = self.pretend_drives()
         answers = []
@@ -1281,7 +1315,8 @@ class TestDriveFormats(RealDrive, TempDirs):
                                     "0083;658;Safari;", str(path)], check=True)
                 os.chflags(folder / "IMG_2.JPG", stat.UF_HIDDEN)
                 source = sources.FolderSource.from_folder(folder)
-                with fb.Importer(self.dest, month_style="german", lazy=True) as importer:
+                with fb.Importer(self.dest, month_style="german", lazy=True,
+                                 careful=True) as importer:
                     result = sources.transfer(source, source.items(), importer)
                 self.assertEqual((result.total, result.failed), (len(names), []))
                 before = self.tree()

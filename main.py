@@ -56,6 +56,11 @@ from pathlib import Path
 from typing import Callable, Iterator
 
 try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
+try:
     from tqdm import tqdm
 except ImportError:  # progress bars are a nice-to-have, not a requirement
     def tqdm(iterable, **_kwargs):
@@ -742,6 +747,15 @@ class Cancelled(Exception):
     """The user pressed "Abbrechen"."""
 
 
+def _wait_until_written(f) -> None:
+    """Return when the data is on the drive, not just on its way there."""
+    f.flush()
+    try:
+        fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)  # macOS: including the drive's cache
+    except (AttributeError, OSError):               # other systems, some drives
+        os.fsync(f.fileno())
+
+
 def _copy_dates(src: Path, dst: Path) -> None:
     """Dates and permissions, as far as the destination knows them. Drives with
     a Windows format (exFAT, FAT32) don't know everything a Mac wants to store
@@ -760,7 +774,8 @@ def _copy_dates(src: Path, dst: Path) -> None:
 def safe_transfer(src: Path, dst: Path, copy: bool,
                   expected_hash: str | None = None,
                   on_bytes: Callable[[int], None] | None = None,
-                  cancelled: Callable[[], bool] | None = None) -> str:
+                  cancelled: Callable[[], bool] | None = None,
+                  careful: bool = False) -> str:
     """Copy src -> dst with hash computation; return the SHA-1 of the data.
 
     The file is streamed once into <dst>.partial, with SHA-1 computed during
@@ -772,6 +787,10 @@ def safe_transfer(src: Path, dst: Path, copy: bool,
 
     `on_bytes(n)` is called for every chunk; `cancelled()` is asked in between
     and stops the copy with `Cancelled`.
+
+    With `careful=True` the file only gets its final name when all of it is
+    really on the drive. So if somebody pulls the cable, a photo is either
+    there or missing, but never there and broken.
 
     Note: hashing during read gives us the source's hash for free, which is
     plenty for dedup. It does not protect against silent disk write
@@ -794,6 +813,8 @@ def safe_transfer(src: Path, dst: Path, copy: bool,
                 h.update(buf)
                 if on_bytes is not None:
                     on_bytes(len(buf))
+            if careful:
+                _wait_until_written(fdst)
         _copy_dates(src, partial)
         sha1 = h.hexdigest()
         if expected_hash is not None and sha1 != expected_hash:
@@ -953,10 +974,11 @@ class Importer:
                  month_style: str = "name", copy: bool = False,
                  dry_run: bool = False, log_file: Path | str | None = None,
                  cache_file: Path | str | None = None, no_cache: bool = False,
-                 lazy: bool = False,
+                 lazy: bool = False, careful: bool = False,
                  quiet: bool = True, progress: ProgressFn | None = None):
         self.dest = Path(dest).expanduser()
         self.lazy = lazy            # see HashCache
+        self.careful = careful      # see safe_transfer
         self.year_suffix = year_suffix
         self.month_style = month_style
         self.copy = copy
@@ -1107,7 +1129,8 @@ class Importer:
             action = "copied" if copy else "moved"
             try:
                 sha1 = safe_transfer(src, target, copy=copy, expected_hash=sha1,
-                                     on_bytes=on_bytes, cancelled=cancelled)
+                                     on_bytes=on_bytes, cancelled=cancelled,
+                                     careful=self.careful)
             except Cancelled:
                 raise
             except Exception as e:

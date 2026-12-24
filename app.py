@@ -1354,10 +1354,12 @@ class Window(QMainWindow):
         return dest
 
     def open_importer(self) -> fb.Importer:
+        dest = self.check_destination()
         importer = fb.Importer(
-            self.check_destination(), year_suffix=self.settings["year_suffix"],
+            dest, year_suffix=self.settings["year_suffix"],
             month_style=self.settings["month_style"], copy=self.settings["copy"],
-            log_file=log_folder() / "uebertragungen.csv", lazy=True)
+            log_file=log_folder() / "uebertragungen.csv", lazy=True,
+            careful=drive_of(dest) is not None)     # cables get pulled
         importer.open()
         return importer
 
@@ -1693,6 +1695,8 @@ class Window(QMainWindow):
                 self.idle.set()
             if hasattr(os, "sync"):
                 os.sync()  # really on the disk before we say "fertig"
+            if not importer.dest.is_dir():
+                raise sources.DestinationGone
             return result, [image for p in result.latest
                             if (image := preview(p)) is not None]
 
