@@ -125,6 +125,7 @@ def test() -> int:
     """Do what the tests ask for, until they are done."""
     start, shown = time.time(), {}
     host, port = (SHARED / "hand.txt").read_text().split()
+    qemu("sendkey esc")         # the start menu is open after the installation
     with socket.create_server((host, int(port))) as door:
         door.settimeout(.2)
         while time.time() - start < 40 * 60:

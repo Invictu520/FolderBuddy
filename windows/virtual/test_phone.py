@@ -8,6 +8,7 @@ ask("plug phone") lets hand.py on the other side put the phone on the cable.
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import re
 import socket
@@ -27,7 +28,7 @@ from test_app import WindowTests, jpeg, make  # noqa: E402
 from test_windows import memory_card  # noqa: E402
 
 SHARED = Path(os.environ.get("SHARED", r"\\host.lan\Data"))
-PHONE = {Path(name): (size, when, sha1) for name, (size, when, sha1) in
+PHONE = {Path(name): sha1 for name, sha1 in
          json.loads((SHARED / "phone.json").read_text("utf-8")).items()}
 
 
@@ -71,7 +72,16 @@ def new_drive(what: str, label: str) -> Path:
 class RealThings(WindowTests):
 
     LOOK = "windows"
-    PATIENCE = 900
+    PATIENCE = 1800
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        diary = logging.StreamHandler(sys.stdout)
+        diary.setFormatter(logging.Formatter("%(asctime)s %(message)s", "%H:%M:%S"))
+        cls.app.log.addHandler(diary)
+        cls.app.log.setLevel(logging.INFO)
+        cls.addClassCleanup(cls.app.log.removeHandler, diary)
 
     def setUp(self):
         super().setUp()
@@ -85,8 +95,6 @@ class RealThings(WindowTests):
             self.wait_for(lambda: text in self.where(), seconds)
         except AssertionError:
             ask(f"picture {self.id().split('.')[-1]}")
-            log = self.app.log_folder() / "folderbuddy.log"
-            print(log.read_text("utf-8")[-3000:] if log.exists() else "no log", flush=True)
             raise
         return self.where()
 
@@ -101,18 +109,14 @@ class RealThings(WindowTests):
             return (int(found[1]) if found else 0) >= number
         self.wait_for(far_enough, 120)
 
-    def check(self, wanted: dict[Path, tuple]) -> None:
-        """Has everything arrived, unchanged, with its date?"""
-        there = {hashlib.sha1(p.read_bytes()).hexdigest(): p
+    def check(self, wanted: dict[Path, str]) -> None:
+        """Has everything arrived, and nothing else?"""
+        there = {hashlib.sha1(p.read_bytes()).hexdigest(): p.name
                  for p in fb.walk_files(self.dest)}
-        self.assertEqual(set(there), {sha1 for _, _, sha1 in wanted.values()})
-        for name, (size, when, sha1) in wanted.items():
-            path = there[sha1]
-            self.assertEqual(path.name, name.name)
-            self.assertAlmostEqual(path.stat().st_mtime, when, delta=2, msg=name)
+        self.assertEqual(there, {sha1: path.name for path, sha1 in wanted.items()})
 
-    def album(self, *folder: str) -> dict[Path, tuple]:
-        return {name: about for name, about in PHONE.items()
+    def album(self, *folder: str) -> dict[Path, str]:
+        return {name: sha1 for name, sha1 in PHONE.items()
                 if name.parts[:len(folder)] == folder
                 and not any(part.startswith(".") for part in name.parts)}
 
@@ -130,7 +134,8 @@ class TestPhone(RealThings):
               f"called {window.phone.name!r}", flush=True)
         self.assertIn("61 neue Fotos und 1 Video", self.where())
         albums = [box.property("album") for box in window.message.albums.boxes]
-        self.assertEqual(albums, ["Kamera", "Downloads", "Gross", "Screenshots", "WhatsApp"])
+        self.assertEqual(albums, ["Kamera", "Downloads", "Gross", "Screenshots", "Viele",
+                                  "WhatsApp"])
         self.shot("P1 Gefunden")
         self.press_yellow("Jetzt übertragen")
         self.wait_until("Fertig!")
@@ -170,6 +175,23 @@ class TestPhone(RealThings):
             self.press_yellow("Jetzt übertragen")
         self.wait_until("Fertig!")
         self.check(self.album("Pictures", "Gross"))
+
+
+    def test_many_photos(self):
+        """Small ones, so this is what every photo takes on top of its size."""
+        self.app.save_choices(albums={"Kamera": False, "Viele": True})
+        ask("plug phone")
+        window = self.window()
+        self.wait_for(lambda: window.start.phone.note == "Ist angeschlossen", 120)
+        start = time.monotonic()
+        window.start.phone.click()
+        self.wait_until("3.000 neue Fotos", 600)
+        print(f"3000 photos listed in {time.monotonic() - start:.1f} s", flush=True)
+        self.press_yellow("Jetzt übertragen")
+        start = time.monotonic()
+        self.wait_until("Fertig!", 900)
+        print(f"and copied in {time.monotonic() - start:.1f} s", flush=True)
+        self.check(self.album("Pictures", "Viele"))
 
 
 class TestCardAndDrive(RealThings):

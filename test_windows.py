@@ -278,6 +278,7 @@ class TestCards(TempDirs):
         # Raw and JPEG of the same picture are one photo.
         self.assertEqual((check.photos, check.videos, len(check.new)), (4, 1, 8))
         result = sources.transfer(source, check.new, importer)
+        importer.close()
         self.assertEqual((result.photos, result.videos, result.failed), (4, 1, []))
         self.assertEqual({Path(name).name for name in self.tree()}, {
             "DSC00001.ARW", "DSC00001.JPG", "DSC00002.ARW", "DSC00002.JPG",

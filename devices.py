@@ -265,12 +265,15 @@ def serve() -> int:
     kind = "camera" if "camera" in sys.argv else "phone"
     out = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
     commands: queue.Queue[dict] = queue.Queue()
+    news = threading.Event()        # there is a command, no need to go on resting
 
     def read_commands() -> None:
         with os.fdopen(os.dup(0), "r", encoding="utf-8") as lines:
             for line in lines:
                 commands.put(json.loads(line))
+                news.set()
         commands.put({"do": "quit"})
+        news.set()
 
     def send(**message) -> None:
         try:
@@ -286,7 +289,8 @@ def serve() -> int:
     if WINDOWS:
         import devices_windows
         phone = devices_windows.connect(
-            send, kind, devices_windows.FolderDevice(Path(fake), plan) if fake else None)
+            send, kind, devices_windows.FolderDevice(Path(fake), plan) if fake else None,
+            rest=news.wait)
     elif fake:
         phone = FakePhone(Path(fake), send, plan)
     else:
@@ -295,6 +299,7 @@ def serve() -> int:
 
     while True:
         phone.wait(0.05)  # does some work, or lets macOS deliver its messages
+        news.clear()
         while not commands.empty():
             command = commands.get()
             if command["do"] == "quit":

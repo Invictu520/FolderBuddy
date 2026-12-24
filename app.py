@@ -1559,6 +1559,7 @@ class Window(QMainWindow):
         self.last_step: Callable[[], None] = self.show_start    # for "try again"
         self.came_from_downloads = False
         self.offered: Offer | None = None       # what "14 neue Fotos" is about
+        self.compared_files: list | None = None     # the last list from a phone
         self.preview_running = False
         self.waiting_for: Path | None = None    # a drive that isn't plugged in
         self.looking = False            # for drives, in the background
@@ -1866,14 +1867,20 @@ class Window(QMainWindow):
             self.update_transfer_hint()
         elif screen is self.device_screens[device.kind]:
             screen.update_from(device)
-            if device.state == devices.READY:
-                self.compare(sources.DeviceSource(device))
+            self.compare_files_of(device)
         elif offered is not None and getattr(offered.source, "device", None) is device:
             # "14 neue Fotos" is on the screen. Has something changed since?
-            if device.state == devices.READY and device.files is not offered.files:
-                self.compare(sources.DeviceSource(device))      # a photo more
-            elif device.state == devices.NONE and offered.check.new:
-                self.show_device(device.kind)                   # cable pulled
+            if device.state == devices.NONE:
+                if offered.check.new:
+                    self.show_device(device.kind)               # cable pulled
+            elif device.files is not offered.files:
+                self.compare_files_of(device)                   # a photo more
+
+    def compare_files_of(self, device: devices.Device) -> None:
+        """Once for every list. News from the phone can come in quick succession."""
+        if device.state == devices.READY and device.files is not self.compared_files:
+            self.compared_files = device.files
+            self.compare(sources.DeviceSource(device))
 
     def cards_changed(self) -> None:
         self.show_what_is_plugged_in()
@@ -1905,6 +1912,7 @@ class Window(QMainWindow):
             self.go(self.message)
             return
         device = self.camera if kind == "camera" else self.phone
+        self.compared_files = None
         self.go(self.device_screens[kind])
         device.open([name for name, ticked in load_choices().get("albums", {}).items()
                      if ticked] or None)
@@ -2060,13 +2068,16 @@ class Window(QMainWindow):
         cancelled = self.is_current()
 
         def work() -> tuple[sources.Source, sources.Check]:
+            start = time.monotonic()
             actual = source(cancelled) if callable(source) else source
             importer = self.open_importer()
             try:
-                return actual, sources.check(actual, importer, cancelled,
-                                             known_doubles())
+                check = sources.check(actual, importer, cancelled, known_doubles())
             finally:
                 importer.close()
+            log.info("%s: %d neu, %d schon da (nach %.1f s)", type(actual).__name__,
+                     len(check.new), check.known, time.monotonic() - start)
+            return actual, check
 
         if (self.screens.currentWidget() not in self.device_screens.values()
                 or not isinstance(source, sources.DeviceSource)):
@@ -2181,6 +2192,7 @@ class Window(QMainWindow):
             self.background.call(lambda: self.show_progress(snapshot))
 
         def work() -> tuple[sources.Result, list[QImage]]:
+            start = time.monotonic()
             try:
                 importer = self.open_importer()
                 try:
@@ -2200,6 +2212,9 @@ class Window(QMainWindow):
                 os.sync()  # really on the disk before we say "fertig"
             if not importer.dest.is_dir():
                 raise sources.DestinationGone
+            log.info("Übertragen: %d Fotos, %d Videos, %d doppelt, %d Fehler, %s "
+                     "(nach %.1f s)", result.photos, result.videos, len(result.doubles),
+                     len(result.failed), result.ended, time.monotonic() - start)
             return result, [image for p in result.latest
                             if (image := preview(p)) is not None]
 

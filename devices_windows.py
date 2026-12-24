@@ -85,18 +85,19 @@ def kind_of(number: int, maker: str, model: str, folders: Callable[[], set[str]]
     return "camera" if "dcim" in names and "android" not in names else "phone"
 
 
-def connect(send, kind: str, devices=None) -> "Watcher":
-    """Look for phones or cameras. `send(type=..., ...)` reports to the app."""
+def connect(send, kind: str, devices=None, rest=time.sleep) -> "Watcher":
+    """Look for phones or cameras. `send(type=..., ...)` reports to the app, and
+    `rest(seconds)` waits until there is something to do."""
     if devices is None:
         import wpd
         devices = wpd.Wpd()
-    return Watcher(send, kind, devices)
+    return Watcher(send, kind, devices, rest)
 
 
 class Watcher:
 
-    def __init__(self, send, kind: str, devices):
-        self.send, self.kind, self.devices = send, kind, devices
+    def __init__(self, send, kind: str, devices, rest=time.sleep):
+        self.send, self.kind, self.devices, self.rest = send, kind, devices, rest
         self.wanted = False                     # the app asked for the photos
         self.albums: list[str] | None = None    # … from these albums
         self.look_at = 0.0
@@ -130,7 +131,7 @@ class Watcher:
         if self.listing is not None:
             self._list_on()
         else:
-            time.sleep(seconds)
+            self.rest(seconds)
 
     def open(self, albums: list[str] | None = None) -> None:
         self.wanted, self.albums = True, albums

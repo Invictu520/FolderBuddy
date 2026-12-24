@@ -1063,6 +1063,7 @@ class Importer:
         self.stats = Stats(dry_run=dry_run, copy=copy)
         self.cache = HashCache(self.dest, self.cache_path)
         self._log_file = self._log_writer = None
+        self._saved_at = time.monotonic()
         # Dry run only: nothing lands in the cache, so remember what was
         # planned to get the same names and the same duplicate decisions as a
         # real run.
@@ -1092,9 +1093,14 @@ class Importer:
             self._log_file = self._log_writer = None
         self.save()
 
-    def save(self) -> None:
+    def save(self, every: float = 0) -> None:
         """Write the hash cache, so the next run knows today's files. Without
-        it the next run takes longer, but nothing goes wrong."""
+        it the next run takes longer, but nothing goes wrong. So in the middle of a
+        transfer `every` so many seconds is enough: with 50,000 photos in the
+        destination it takes as long as a few new ones."""
+        if time.monotonic() - self._saved_at < every:
+            return
+        self._saved_at = time.monotonic()
         if not os.path.isdir(self.dest):
             return  # writing would create the folder again, but without the photos
         if not self.dry_run and not self.no_cache:

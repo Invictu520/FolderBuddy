@@ -596,7 +596,7 @@ def _from_folder(source, items, importer, progress, on_bytes, on_file, cancelled
     for start in range(0, len(paths), 100):
         importer.add(paths[start:start + 100], copy=source.keep_originals,
                      on_bytes=on_bytes, on_file=done, cancelled=cancelled)
-        importer.save()
+        importer.save(every=10)
 
 
 def _from_afar(source, items, importer, result, progress, on_bytes, on_file, cancelled):
@@ -611,7 +611,7 @@ def _from_afar(source, items, importer, result, progress, on_bytes, on_file, can
                 importer.add(list(batch), copy=False,
                              on_file=lambda src, outcome, target:
                              on_file(batch[src], outcome, target))
-                importer.save()
+                importer.save(every=10)
             batch.clear()
             batch_bytes = 0
 
