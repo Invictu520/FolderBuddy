@@ -14,6 +14,8 @@ for /L %%i in (1,1,90) do (
 :found
 echo Windows is up, the shared folder is %SHARED% > %SHARED%\progress.txt
 ver >> %SHARED%\progress.txt
+rem The phone is in Linux, and lives by the time there. Real ones have the local time.
+tzutil /s UTC
 powershell -NoProfile -Command "Set-SmbClientConfiguration -FileNotFoundCacheLifetime 0 -DirectoryCacheLifetime 0 -FileInfoCacheLifetime 0 -Force" >> %SHARED%\progress.txt 2>&1
 python.exe /quiet InstallAllUsers=1 TargetDir=C:\Python Include_test=0 Include_doc=0 > NUL
 C:\Python\python.exe -m pip install --quiet --no-index --find-links wheels PySide6-Essentials >> %SHARED%\progress.txt 2>&1

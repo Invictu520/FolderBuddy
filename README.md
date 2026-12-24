@@ -19,31 +19,51 @@ It **skips duplicates** anywhere in the destination tree (so manually curated fo
 
 ---
 
-## 🍎 The simple Mac app
+## 🖼️ The simple app (Windows and Mac)
 
-For people who want their photos on the Mac or on an external drive, and nothing else. Two choices (iPhone or folder), one yellow button that is always the next step, German texts.
+For people who want their photos on the computer or on an external drive, and nothing else. A few pictures to click on, one yellow button that is always the next step, German texts.
 
-- **iPhone on the cable**, no detour through a folder. Only new photos are copied, nothing on the phone is ever changed.
+- **Phone on the cable**, no detour through a folder: Android phones on Windows, iPhones on the Mac. Only new photos are copied, nothing on the phone is ever changed.
+- **Camera (Windows):** put in the memory card, or connect the camera with its cable. Nothing on the card is ever changed or deleted, not even when folders are set to *verschieben*.
 - **Downloads from the cloud:** finds folders, ZIP files and loose photos in *Downloads* by itself and shows what's new. Any other folder can be picked or dropped into the window.
-- **Where to:** asked once at the first start, later changed with *Ändern* on the start screen. Either a folder on the Mac (`Bilder/Fotos/2026/12_Dezember`) or an external drive, which can be ejected with one click afterwards. The drive needs a format that a Mac can write to (exFAT or APFS, not NTFS).
-- **Hard to get wrong:** the second half of a double click doesn't press anything on the next screen, unfinished downloads are left alone, the photo folder is recognised after being renamed, and a missing drive is asked for before anything else happens. Whatever exists only on the iPhone is mentioned on the last screen.
-- Nothing to install: Python and exiftool are inside the app.
+- **Where to:** asked once at the first start, later changed with *Ändern* on the start screen. Either a folder on the computer (`Bilder/Fotos/2026/12_Dezember`) or an external drive, which can be ejected with one click afterwards. In a folder that this script has sorted before, the app goes on in the same style (`2026_Daniel/December`).
+- **Hard to get wrong:** the second half of a double click doesn't press anything on the next screen, unfinished downloads are left alone, the photo folder is recognised after being renamed, and a missing drive is asked for before anything else happens. Whatever exists only on the phone is mentioned on the last screen.
+- Python and exiftool are inside the app, nothing else has to be installed.
 
-**Get it:** GitHub builds it on every push (*Actions* → newest run → *Artifacts* → `FolderBuddy`), or run `sh mac/build.sh` on a Mac. One file for Intel and Apple chips, macOS 14 or newer.
+### Windows
+
+**Get it:** GitHub builds it on every push (*Actions* → *Windows app* → newest run → *Artifacts* → `FolderBuddy-Windows`), or run `windows/build.ps1` with Python 3.13 and [Inno Setup 6](https://jrsoftware.org/isinfo.php). For Windows 10 and 11. The installer needs no administrator, and the app can be removed again under *Einstellungen → Apps*.
+
+**First start:** the installer isn't signed, so Windows warns about it once. Click *Weitere Informationen*, then *Trotzdem ausführen*.
+
+**Android:** a phone on the cable only gets charged until you allow more. Unlock it, tap on the notification about USB and pick *Dateiübertragung*. The app begins with the album of the camera; Screenshots, WhatsApp, Downloads and all the others can be ticked, and it remembers which ones.
+
+**Sony:** a photo as RAW and JPEG counts as one. The small copies of videos that some cameras add for editing (`M4ROOT/SUB`) stay on the card.
+
+**Drive letters** may change as they like. A drive is recognised by its serial number, so photos don't end up on a memory card that happens to have got the letter of the backup drive.
+
+### Mac
+
+**Get it:** *Actions* → *Mac app* → newest run → *Artifacts* → `FolderBuddy`, or run `sh mac/build.sh` on a Mac. One file for Intel and Apple chips, macOS 14 or newer. External drives need a format that a Mac can write to (exFAT or APFS, not NTFS).
 
 **First start:** the app isn't notarized by Apple, so macOS blocks it once. Open it, close the warning, then go to *Systemeinstellungen → Datenschutz & Sicherheit* and click *Dennoch öffnen*.
 
 **iCloud:** if the iPhone saves space with "iPhone-Speicher optimieren", some originals exist only in the cloud and can't come over the cable. Download those at icloud.com and use the folder option.
 
-**Try it without an iPhone** (also on Windows): `pip install PySide6-Essentials`, set `FOLDERBUDDY_FAKE_PHONE` to a folder with photos, then `python app.py`.
+### What is where
+
+**Try it without any devices:** `pip install PySide6-Essentials`, set `FOLDERBUDDY_FAKE_PHONE`, `FOLDERBUDDY_FAKE_CAMERA` or `FOLDERBUDDY_FAKE_CARD` to a folder with photos, then `python app.py`. With `FOLDERBUDDY_LOOK` set to `windows` or `mac` it looks like the app for the other system. The tests run with `python -m unittest`.
 
 | File | What it does |
 |---|---|
 | `app.py` | The window |
-| `sources.py` | iPhone, folder and ZIP file; finds out what's new |
-| `iphone.py`, `devices_mac.py` | Access to the iPhone through Apple's ImageCaptureCore |
+| `sources.py` | Phone, camera, memory card, folder and ZIP file; finds out what's new |
+| `devices.py` | Phones and cameras on the cable: `devices_mac.py` with Apple's ImageCaptureCore, `devices_windows.py` and `wpd.py` with Windows Portable Devices |
+| `system_windows.py` | Drives, ejecting, previews: whatever only Windows can tell |
 | `main.py` | Sorting, duplicate check, safe copying (shared with everything below) |
-| `mac/` | Build scripts and the script that draws the pictures |
+| `make_pictures.py` | Draws `pictures/` |
+| `mac/`, `windows/` | Build scripts, and tests for the finished app |
+| `windows/virtual/` | Installs a Windows 11 in a virtual machine on GitHub and connects a phone, a memory card and a drive to it. Runs when the commit message says `[phone]` |
 
 The app contains [exiftool](https://exiftool.org) by Phil Harvey (Perl license), [Qt for Python](https://doc.qt.io/qtforpython) (LGPL) and the font [Atkinson Hyperlegible Next](https://www.brailleinstitute.org/freefont/) (OFL).
 
@@ -58,7 +78,7 @@ The app contains [exiftool](https://exiftool.org) by Phil Harvey (Perl license),
 
 Everything you choose is remembered in `folderbuddy.ini` next to the script. At the end you get a summary per folder, a list of file types that were left behind, and a button to open the destination.
 
-Phones that connect via MTP (most Android phones, iPhones) don't appear as a drive, so copy their `DCIM` folder to the PC first and pick that folder.
+Phones that connect via MTP (most Android phones, iPhones) don't appear as a drive, so copy their `DCIM` folder to the PC first and pick that folder, or use the simple app above.
 
 ---
 
@@ -81,7 +101,7 @@ Phones that connect via MTP (most Android phones, iPhones) don't appear as a dri
 
 ## 🖼️ Supported File Types
 
-- **Images:** `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif`, `.gif`, `.heic`, `.heif`, `.webp`, `.avif`, `.jxl`
+- **Images:** `.jpg`, `.jpeg`, `.png`, `.bmp`, `.tiff`, `.tif`, `.gif`, `.heic`, `.heif`, `.hif`, `.webp`, `.avif`, `.jxl`
 - **Videos:** `.mp4`, `.mov`, `.avi`, `.mkv`, `.hevc`, `.webm`, `.3gp`, `.wmv`, `.m4v`, `.mts`, `.m2ts`
 - **RAW:** `.cr2`, `.cr3`, `.nef`, `.arw`, `.dng`, `.rw2`, `.orf`, `.raf`
 

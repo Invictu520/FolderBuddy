@@ -828,6 +828,7 @@ class WindowTests(TempDirs):
     def check_room(self):
         """No text may be cut off. Every system draws letters a bit differently."""
         from PySide6.QtGui import QFontMetrics
+        self.run_window(lambda: False, .1)      # everything has to find its place
         screen = self.window_.screens.currentWidget()
         for text in screen.findChildren(self.app.QLabel):
             if text.isVisible() and text.text():

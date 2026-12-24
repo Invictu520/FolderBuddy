@@ -1,10 +1,11 @@
 """The hand on the cable, for try_phone.sh: does what test_phone.py asks for, and
 shows what is going on in the virtual Windows.
 
-    python3 windows/virtual/hand.py FOLDER MINUTES
+    python3 windows/virtual/hand.py FOLDER install     until Windows is ready
+    python3 windows/virtual/hand.py FOLDER test        until the tests are done
 
-test_phone.py writes for example "plug phone" to ask.txt in the shared folder, and
-waits for answer.txt.
+test_phone.py writes for example "plug phone." to ask-1.txt in the shared folder, and
+waits for answer-1.txt.
 """
 
 import socket
@@ -18,7 +19,8 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from show_pictures import show  # noqa: E402
 
-WORK, MINUTES = Path(sys.argv[1]), int(sys.argv[2])
+WORK, TASK = Path(sys.argv[1]), sys.argv[2]
+MINUTES = {"install": 60, "test": 40}[TASK]
 SHARED, MONITOR = WORK / "shared", WORK / "images" / "monitor.sock"
 PLUG = {
     "phone": ["device_add usb-mtp,id=phone,rootdir=/phone,desc=Pixel,bus=cables.0"],
@@ -71,6 +73,10 @@ def picture(name: str) -> None:
         print("no picture:", e, flush=True)
 
 
+def read(path: Path) -> list[str]:
+    return path.read_text("utf-8", "replace").splitlines() if path.exists() else []
+
+
 def show_new(path: Path, shown: dict) -> None:
     if path.exists():
         text = path.read_bytes().decode("utf-8", "replace")
@@ -90,17 +96,26 @@ def container() -> str:
 
 
 def main() -> int:
-    start, shown, last_look = time.time(), {}, time.time()
+    start, shown, last_look, number = time.time(), {}, time.time(), 1
     while time.time() - start < 60 * MINUTES:
         time.sleep(.2)
         now = f"[{time.time() - start:.0f} s]"
-        for name in ("progress.txt", "test.log"):
-            show_new(SHARED / name, shown)
-        ask = SHARED / "ask.txt"
-        if ask.exists():
-            time.sleep(.1)
-            what, _, thing = ask.read_text().strip().partition(" ")
-            ask.unlink()
+        show_new(SHARED / ("progress.txt" if TASK == "install" else "test.log"), shown)
+        if TASK == "install":
+            if any("Python is ready" in line for line in read(SHARED / "progress.txt")):
+                return 0
+            if time.time() - last_look > 120:
+                last_look = time.time()
+                about = container()
+                print(now, about, flush=True)
+                if not about.startswith("running"):
+                    return 1
+                if MONITOR.exists():
+                    picture(f"installing-{int(time.time() - start)}")
+            continue
+        question = " ".join(read(SHARED / f"ask-{number}.txt"))
+        if question.endswith("."):
+            what, _, thing = question[:-1].partition(" ")
             if what == "picture":
                 picture(thing)
                 answers = ["ok"]
@@ -108,20 +123,14 @@ def main() -> int:
                 answers = [qemu(c) for c in
                            (PLUG[thing] if what == "plug" else [UNPLUG[thing]])]
             print(f"{now} {what} {thing}: {answers}", flush=True)
-            (SHARED / "answer.tmp").write_text(" | ".join(answers))
-            (SHARED / "answer.tmp").rename(SHARED / "answer.txt")
+            answer = SHARED / f"answer-{number}.tmp"
+            answer.write_text(" | ".join(answers))
+            answer.rename(answer.with_suffix(".txt"))
+            number += 1
         if (SHARED / "finished.txt").exists():
             time.sleep(1)
             show_new(SHARED / "test.log", shown)
             return int((SHARED / "finished.txt").read_text().strip() or 1)
-        if not shown and time.time() - last_look > 120:      # still installing
-            last_look = time.time()
-            about = container()
-            print(now, about, flush=True)
-            if not about.startswith("running"):
-                return 1
-            if MONITOR.exists():
-                picture(f"installing-{int(time.time() - start)}")
     picture("too-late")
     print(container())
     print("This takes too long.")

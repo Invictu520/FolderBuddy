@@ -5,6 +5,8 @@
 # and an external drive. They can be pulled in the middle of a transfer.
 #
 #   windows/virtual/try_phone.sh        expects dist/FolderBuddy-Setup.exe
+#   windows/virtual/try_phone.sh install, windows/virtual/try_phone.sh test
+#                                       the same in two steps
 #
 # Needs Linux with KVM, Docker and about 45 GB of disk space, by default in
 # build/phone. The Windows is the one that Microsoft offers for trying things out.
@@ -13,6 +15,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 here=windows/virtual
 work=${WORK:-$PWD/build/phone}
+if [ "${1:-}" = test ]; then exec python3 $here/hand.py "$work" test; fi
 rm -rf "${work:?}"/*
 mkdir -p "$work"/{oem,shared,storage,phone,images}
 
@@ -43,4 +46,5 @@ docker run -d --name windows --device=/dev/kvm --device=/dev/net/tun \
     -v "$work/storage:/storage" -v "$work/shared:/shared" -v "$work/oem:/oem" \
     -v "$work/phone:/phone" -v "$work/images:/images" \
     docker.io/dockurr/windows > /dev/null
-exec python3 $here/hand.py "$work" "${MINUTES:-80}"
+python3 $here/hand.py "$work" install
+if [ "${1:-}" != install ]; then python3 $here/hand.py "$work" test; fi

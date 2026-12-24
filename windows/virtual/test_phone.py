@@ -7,8 +7,10 @@ ask("plug phone") lets hand.py on the other side put the phone on the cable.
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -28,12 +30,14 @@ PHONE = {Path(name): (size, when, sha1) for name, (size, when, sha1) in
          json.loads((SHARED / "phone.json").read_text("utf-8")).items()}
 
 
+questions = itertools.count(1)
+
+
 def ask(what: str) -> str:
     """Let the hand do something, and wait until it's done."""
-    answer = SHARED / "answer.txt"
-    answer.unlink(missing_ok=True)
-    (SHARED / "ask.tmp").write_text(what)
-    os.replace(SHARED / "ask.tmp", SHARED / "ask.txt")
+    number = next(questions)
+    (SHARED / f"ask-{number}.txt").write_text(what + ".")   # the dot: that's all
+    answer = SHARED / f"answer-{number}.txt"
     end = time.monotonic() + 60
     while not answer.exists():
         assert time.monotonic() < end, "no answer"
@@ -89,6 +93,13 @@ class RealThings(WindowTests):
     def shot(self, name: str):
         super().shot(name)
         ask(f"picture {name.split()[0]}")
+
+    def wait_for_photo(self, number: int) -> None:
+        """Until at least so many have been transferred."""
+        def far_enough() -> bool:
+            found = re.match(r"(?:Foto|Video) (\d+) von", self.where())
+            return (int(found[1]) if found else 0) >= number
+        self.wait_for(far_enough, 120)
 
     def check(self, wanted: dict[Path, tuple]) -> None:
         """Has everything arrived, unchanged, with its date?"""
@@ -148,8 +159,8 @@ class TestPhone(RealThings):
         self.wait_until("40 neue Fotos")
         self.press_yellow("Jetzt übertragen")
         for photo in (8, 20):
-            self.wait_until(f"Foto {photo} von")
-            time.sleep(.4)
+            self.wait_for_photo(photo)
+            time.sleep(.2)
             ask("unplug phone")
             self.wait_until("Das Handy ist nicht mehr verbunden")
             self.press_yellow("Weiter übertragen")
@@ -188,7 +199,7 @@ class TestCardAndDrive(RealThings):
         self.wait_until("59 neue Fotos und 1 Video")
         self.shot("P3 Karte")
         self.press_yellow("Jetzt übertragen")
-        self.wait_until("Foto 45 von")
+        self.wait_for_photo(32)         # the small ones are done by then
         ask("unplug card")
         self.wait_until("Die Speicherkarte fehlt")
         self.press_yellow("Weiter übertragen")
@@ -196,16 +207,18 @@ class TestCardAndDrive(RealThings):
         ask("plug card")
         self.wait_until("die werden übersprungen")
         self.press_yellow("Jetzt übertragen")
-        self.wait_until("Foto 2 von")
+        self.wait_for_photo(2)
         ask("unplug disk")
         self.wait_until("Die Festplatte „Backup“ fehlt")
-        # The drive comes back with another letter: somebody else has the old one.
-        ask("unplug card")
-        powershell(f"subst {disk.drive} C:\\Windows\\Temp")
-        ask("plug card")
+        # The worst that can happen: the drive comes back with another letter,
+        # because the memory card has got the old one. "mountvol /r" lets Windows
+        # forget whose it was.
+        powershell("mountvol /r")
+        powershell(f"Set-Partition -DriveLetter {card.drive[0]} "
+                   f"-NewDriveLetter {disk.drive[0]}")
+        self.assertEqual(windows.volume(disk).label, "KARTE")
         ask("plug disk")
         self.wait_until("die werden übersprungen")
-        powershell(f"subst {disk.drive} /d")
         self.press_yellow("Jetzt übertragen")
         text = self.wait_until("Fertig!")
         self.assertIn("die Festplatte erst nach dem Auswerfen", text)
@@ -215,7 +228,9 @@ class TestCardAndDrive(RealThings):
         self.dest = now
         self.assertEqual(len(self.tree()), 63)
         self.assertFalse(list(now.rglob("*.partial")))
-        card = windows.cards()[0]
+        [card] = windows.cards()
+        self.assertEqual(card, disk)
+        self.assertFalse((card / "Fotos").exists())
         for path in fb.walk_files(card / "DCIM"):
             copy = next(p for p in fb.walk_files(now) if p.name == path.name)
             self.assertEqual(copy.read_bytes(), path.read_bytes())

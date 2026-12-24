@@ -1,3 +1,4 @@
 # What the app for Windows is built with. Pinned, so it can be rebuilt unchanged.
+# Qt 6.12 is the last one that runs on Windows 10.
 PySide6-Essentials==6.12.1
 pyinstaller==6.22.3

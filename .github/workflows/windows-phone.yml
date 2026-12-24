@@ -54,7 +54,10 @@ jobs:
           sudo mkdir -p "$place"
           sudo chown "$USER" "$place"
           echo "WORK=$place" >> "$GITHUB_ENV"
-      - run: bash windows/virtual/try_phone.sh
+      - name: Install Windows
+        run: bash windows/virtual/try_phone.sh install
+      - name: Plug in and pull a phone, a memory card and a drive
+        run: bash windows/virtual/try_phone.sh test
       - uses: actions/upload-artifact@v7
         if: always()
         with:
