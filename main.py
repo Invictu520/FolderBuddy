@@ -26,8 +26,8 @@ Key features
 * Detects camera cards / cameras (drives with a DCIM folder) as source.
 * German end-of-run summary per month, plus a list of ignored file types.
 
-A window with all options lives in gui.py, the simple Mac app in app.py. Both
-use the `Importer` class below.
+A window with all options lives in gui.py, the simple app in app.py. Both use the
+`Importer` class below.
 
 Requires: Python 3.9+ and the `exiftool` binary (on PATH or next to this
 script). `tqdm` is optional and only used for progress bars on the console.
@@ -50,6 +50,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from dataclasses import dataclass, asdict, field
 from datetime import datetime, timedelta, timezone
@@ -75,7 +76,7 @@ except ImportError:  # progress bars are a nice-to-have, not a requirement
 SUPPORTED_EXTENSIONS = {
     # images
     ".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".gif", ".heic", ".heif",
-    ".webp", ".avif", ".jxl",
+    ".hif", ".webp", ".avif", ".jxl",
     # video
     ".mp4", ".mov", ".avi", ".mkv", ".hevc", ".webm", ".3gp", ".wmv", ".m4v",
     ".mts", ".m2ts",
@@ -128,14 +129,14 @@ DEFAULT_CACHE_NAME = ".folderbuddy_cache.json"
 MTIME_TOLERANCE = 2.0
 
 # Folder with the files that ship with FolderBuddy (exiftool, pictures). In the
-# packaged Mac app that is a folder inside the app.
+# packaged app that is a folder inside the app.
 APP_DIR = Path(getattr(sys, "_MEIPASS", None) or Path(__file__).resolve().parent)
 CONFIG_PATH = APP_DIR / "folderbuddy.ini"
 CONFIG_SECTION = "FolderBuddy"
 
 # Month folder styles: "name" -> March (default, matches the existing
 # archive), "number" -> 03_March (sorts correctly in Explorer),
-# "german" -> 03_März (the Mac app's default).
+# "german" -> 03_März (the app's default).
 MONTH_STYLES = ("name", "number", "german")
 
 # progress(phase, done, total) — used by the GUI instead of tqdm.
@@ -160,6 +161,7 @@ DEFAULT_SETTINGS = {
     "copy": False,
     "month_style": "name",
     "log_file": "",
+    "drive": "",        # the app for Windows notes which drive the photos are on
 }
 
 
@@ -209,7 +211,7 @@ def save_settings(settings: dict, path: Path | None = None) -> None:
 def find_exiftool() -> str | None:
     """exiftool next to this script wins (no PATH fiddling needed), then PATH."""
     # Not "exiftool(-k).exe": that build waits for a key press and would hang.
-    for name in ("exiftool.exe", "exiftool"):
+    for name in ("exiftool.exe", "exiftool", "exiftool/exiftool.exe"):
         candidate = APP_DIR / name
         if candidate.is_file():
             return str(candidate)
@@ -286,23 +288,42 @@ def open_folder(path: Path) -> None:
 # downloads that Safari hasn't finished yet.
 SKIPPED_FOLDERS = (".photoslibrary", ".app", ".download")
 
+# Folders on drives that hold photos nobody wants: the ones that have been thrown
+# away, and the tiny pictures that Sony cameras make of every video.
+SKIPPED_NAMES = {"__macosx", "$recycle.bin", "system volume information", "thmbnl"}
+
 
 def walk_files(root: Path) -> Iterator[Path]:
     """All files below root, without the junk nobody wants sorted.
 
-    Skips SKIPPED_FOLDERS and hidden files: macOS leaves a "._IMG_1.JPG" next
-    to every photo on USB drives, which looks like a photo but isn't one.
+    Skips SKIPPED_FOLDERS, SKIPPED_NAMES and hidden files: macOS leaves a
+    "._IMG_1.JPG" next to every photo on USB drives, which looks like a photo but
+    isn't one. Also leaves out M4ROOT/SUB on memory cards from Sony, where there is
+    a small copy of every video for editing on slow computers.
     """
     for folder, subfolders, names in os.walk(root):
+        on_card = os.path.basename(folder).upper() == "M4ROOT"
         subfolders[:] = [d for d in subfolders
-                         if not d.startswith(".") and d != "__MACOSX"
-                         and not d.lower().endswith(SKIPPED_FOLDERS)]
+                         if not d.startswith(".") and d.lower() not in SKIPPED_NAMES
+                         and not d.lower().endswith(SKIPPED_FOLDERS)
+                         and not (on_card and d.upper() == "SUB")]
         for name in names:
             if name.startswith("."):
                 continue
             path = Path(folder, name)
             if os.path.isfile(path):  # unlike Path.is_file(), never raises
                 yield path
+
+
+def safe_name(name: str) -> str:
+    """The name of a file from a phone or a ZIP file, as Windows can store it.
+    "Bild 12:30?.jpg" is a fine name for Android and for a Mac."""
+    if os.name != "nt":
+        return name
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name).rstrip(" .")
+    if not name or re.fullmatch(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", name, re.I):
+        name = "_" + name       # those names belong to Windows itself
+    return name
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +397,7 @@ class HashCache:
         with tmp.open("w", encoding="utf-8") as f:
             json.dump({rel: asdict(e) for rel, e in self.entries.items()
                        if e.sha1}, f)
-        os.replace(tmp, self.cache_path)
+        _rename(tmp, self.cache_path)
         self._dirty = False
         log.debug("Saved %d cache entries to %s",
                   len(self.entries), self.cache_path)
@@ -550,7 +571,7 @@ def fallback_date(path: Path) -> tuple[datetime, str]:
 
 
 # The command line and gui.py insist on exiftool and explain how to get it. The
-# Mac app can't expect that from its users: it sets this to True and carries on
+# simple app can't expect that from its users: it sets this to True and carries on
 # with simple_date() whenever exiftool doesn't deliver, for example should a
 # future macOS no longer bring the Perl that runs it.
 DATES_WITHOUT_EXIFTOOL = False
@@ -761,12 +782,36 @@ def _wait_until_written(f) -> None:
     _flush(f.fileno())
 
 
+def _rename(src: Path, dst: Path, careful: bool = False) -> None:
+    """Give a file its final name, replacing an older one.
+
+    On Windows, virus scanners and the search index like to have a look at new
+    files, and in the meantime nobody may rename them. So try for a few seconds.
+    With `careful` the new name is on the drive as well when this returns.
+    """
+    for pause in (.05, .1, .2, .5, 1, 2, 0):
+        try:
+            if careful and os.name == "nt":
+                import ctypes
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                # MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH
+                if not kernel32.MoveFileExW(str(src), str(dst), 1 | 8):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            else:
+                os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt" or not pause:
+                raise
+            time.sleep(pause)
+
+
 def _wait_until_listed(dst: Path) -> None:
     """The same for the entries in the folders that lead to the file (month,
     year, destination). FAT32 in particular takes its time with them, and
     without them nobody finds the file again."""
     if os.name == "nt":
-        return  # folders can't be opened there
+        return  # folders can't be opened there; _rename() has taken care of it
     for folder in list(dst.parents)[:3]:
         fd = os.open(folder, os.O_RDONLY)   # raises if the drive is gone
         try:
@@ -843,7 +888,7 @@ def safe_transfer(src: Path, dst: Path, copy: bool,
         sha1 = h.hexdigest()
         if expected_hash is not None and sha1 != expected_hash:
             raise IOError(f"Hash mismatch after copy: {sha1} != {expected_hash}")
-        os.replace(partial, dst)
+        _rename(partial, dst, careful)
     except Exception:
         if partial.exists():
             try:
@@ -988,8 +1033,8 @@ class Importer:
     """Sorts files into one destination folder.
 
     Opens the destination once (hash cache, CSV log) and can then be fed as
-    often as needed: `run_transfer` hands over everything in one go, the Mac
-    app sends small batches while they arrive from the iPhone.
+    often as needed: `run_transfer` hands over everything in one go, the simple
+    app sends small batches while they arrive from the phone.
 
         with Importer(dest, year_suffix="Daniel") as importer:
             importer.add(files)

@@ -1,8 +1,9 @@
 """
 Tests for the simple app: photo sources, the iPhone helper and the window.
 
-The iPhone tests use the simulated phone from iphone.py. On a Mac, the code for
-Apple's ImageCaptureCore is tested as well, with a stand-in for the phone.
+The iPhone tests use the simulated phone from devices.py. On a Mac, the code for
+Apple's ImageCaptureCore is tested as well, with a stand-in for the phone. What
+only the app for Windows has is in test_windows.py.
 """
 
 import faulthandler
@@ -24,7 +25,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import iphone  # noqa: E402
+import devices  # noqa: E402
 import main as fb  # noqa: E402
 import sources  # noqa: E402
 
@@ -452,15 +453,15 @@ class TestIPhone(TempDirs):
         make(self.camera_roll / "101APPLE" / "WhatsApp.jpg", b"no date inside",
              datetime(2026, 8, 3, 12, 0))
 
-    def phone(self, plan="delay=0.02") -> iphone.IPhone:
-        env = {iphone.FAKE_FOLDER: str(self.camera_roll),
-               "FOLDERBUDDY_FAKE_IPHONE_PLAN": plan}
+    def phone(self, plan="delay=0.02") -> devices.Device:
+        env = {devices.FAKE_FOLDERS["phone"]: str(self.camera_roll),
+               "FOLDERBUDDY_FAKE_PLAN": plan}
         states = []
-        phone = iphone.IPhone(lambda: states.append(phone.state))
+        phone = devices.Device(lambda: states.append(phone.state))
         phone.states = states
         with patch.dict(os.environ, env):
             phone.start()
-            self.wait_for(lambda: phone.state == iphone.CONNECTED)
+            self.wait_for(lambda: phone.state == devices.CONNECTED)
         self.addCleanup(phone.stop)
         return phone
 
@@ -473,18 +474,18 @@ class TestIPhone(TempDirs):
     def ready_phone(self, plan="delay=0.02"):
         phone = self.phone(plan)
         phone.open()
-        self.wait_for(lambda: phone.state == iphone.READY)
+        self.wait_for(lambda: phone.state == devices.READY)
         return phone
 
     def test_states_until_ready(self):
         phone = self.ready_phone("delay=0.02,icloud=1")
-        self.assertEqual(phone.states[:2], [iphone.LOCKED, iphone.CONNECTED])
-        self.assertIn(iphone.READING, phone.states)
+        self.assertEqual(phone.states[:2], [devices.LOCKED, devices.CONNECTED])
+        self.assertIn(devices.READING, phone.states)
         self.assertTrue(phone.icloud_photos)
         self.assertEqual(len(phone.files), 8)
 
     def test_transfer(self):
-        source = sources.PhoneSource(self.ready_phone())
+        source = sources.DeviceSource(self.ready_phone())
         importer = self.importer()
         check = sources.check(source, importer)
         self.assertEqual((check.photos, check.videos), (6, 0))  # one Live Photo
@@ -503,19 +504,19 @@ class TestIPhone(TempDirs):
         self.assertEqual(sources.check(source, self.importer()).new, [])
 
     def test_unplugged_in_between(self):
-        source = sources.PhoneSource(self.ready_phone("delay=0.02,unplug=3"))
+        source = sources.DeviceSource(self.ready_phone("delay=0.02,unplug=3"))
         importer = self.importer()
         check = sources.check(source, importer)
         result = sources.transfer(source, check.new, importer)
         self.assertEqual(result.ended, "unplugged")
         self.assertEqual(len(self.tree()), 3)  # those are safe
         # Plugged in again: only the rest is left.
-        source = sources.PhoneSource(self.ready_phone())
+        source = sources.DeviceSource(self.ready_phone())
         check = sources.check(source, self.importer())
         self.assertEqual(len(check.new), 4)
 
     def test_one_bad_file_does_not_stop_the_rest(self):
-        source = sources.PhoneSource(self.ready_phone("delay=0.02,fail=IMG_3"))
+        source = sources.DeviceSource(self.ready_phone("delay=0.02,fail=IMG_3"))
         importer = self.importer()
         with patch.object(sources.time, "sleep", lambda s: None):
             result = sources.transfer(source, source.items(), importer)
@@ -525,7 +526,7 @@ class TestIPhone(TempDirs):
 
     def test_phone_that_stops_answering(self):
         """Three failures in a row are enough: no waiting for a thousand more."""
-        source = sources.PhoneSource(self.ready_phone("delay=0.02,fail=IMG"))
+        source = sources.DeviceSource(self.ready_phone("delay=0.02,fail=IMG"))
         importer = self.importer()
         with patch.object(sources.time, "sleep", lambda s: None):
             result = sources.transfer(source, source.items(), importer)
@@ -535,12 +536,12 @@ class TestIPhone(TempDirs):
         """The same id can mean another photo by then; name and size decide."""
         phone = self.ready_phone()
         old = next(f for f in phone.files if f.name == "IMG_2.HEIC")
-        renumbered = iphone.PhoneFile(old.id + 100, old.name, old.size, old.when)
+        renumbered = devices.File(old.id + 100, old.name, old.size, old.when)
         (self.root / "a").mkdir()
         self.assertEqual([p.name for p in phone.save(renumbered, self.root / "a")],
                          ["IMG_2.HEIC"])
-        with self.assertRaises(iphone.SaveFailed):
-            phone.save(iphone.PhoneFile(old.id, "IMG_99.HEIC", 5, None), self.root)
+        with self.assertRaises(devices.SaveFailed):
+            phone.save(devices.File(old.id, "IMG_99.HEIC", 5, None), self.root)
 
     def test_helper_ends_with_the_app(self):
         phone = self.phone()
@@ -555,9 +556,9 @@ class TestImageCaptureCore(TempDirs):
     stand-in object plays the phone, and the real framework only has to start."""
 
     def connect(self):
-        import iphone_mac
+        import devices_mac
         self.sent = []
-        watcher = iphone_mac.connect(lambda **message: self.sent.append(message))
+        watcher = devices_mac.connect(lambda **message: self.sent.append(message))
         self.addCleanup(watcher.close)
         return watcher
 
@@ -580,8 +581,8 @@ class TestImageCaptureCore(TempDirs):
         self.assertEqual(self.types(), [])
 
     def test_messages_have_the_types_apple_sends(self):
-        import iphone_mac
-        watcher = iphone_mac.PhoneWatcher
+        import devices_mac
+        watcher = devices_mac.PhoneWatcher
         for method, arguments in (
                 (watcher.deviceBrowser_didAddDevice_moreComing_, 3),
                 (watcher.didDownloadFile_error_options_contextInfo_, 4)):
@@ -694,19 +695,22 @@ class WindowTests(TempDirs):
     With FOLDERBUDDY_SCREENSHOTS=folder every screen is saved as a picture.
     """
 
+    LOOK = "mac"        # or "windows"; both versions run on every system
+    PATIENCE = 90       # seconds for one test
+
     @classmethod
     def setUpClass(cls):
-        if sys.platform != "darwin":
+        if sys.platform not in ("darwin", "win32"):
             os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         # A window that hangs says where, instead of blocking the build.
-        faulthandler.dump_traceback_later(90, exit=True)
+        faulthandler.dump_traceback_later(cls.PATIENCE, exit=True)
         import app
         cls.app = app
         cls.qt = app.QApplication.instance() or app.create_app()
 
     def setUp(self):
         super().setUp()
-        faulthandler.dump_traceback_later(90, exit=True)
+        faulthandler.dump_traceback_later(self.PATIENCE, exit=True)
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
         self.home = self.root / "home"
         self.dest = self.home / "Pictures" / "Fotos"
@@ -714,10 +718,16 @@ class WindowTests(TempDirs):
         (self.home / "Downloads").mkdir(parents=True)
         self.opened = []
         env = {"HOME": str(self.home), "USERPROFILE": str(self.home),
-               "APPDATA": str(self.home), iphone.FAKE_FOLDER: str(self.camera_roll)}
+               "APPDATA": str(self.home), "FOLDERBUDDY_LOOK": self.LOOK,
+               devices.FAKE_FOLDERS["phone"]: str(self.camera_roll),
+               devices.FAKE_FOLDERS["camera"]: str(self.root / "camera"),
+               "FOLDERBUDDY_FAKE_CARD": str(self.root / "card")}
         for patcher in (patch.dict(os.environ, env),
+                        patch.object(devices, "WINDOWS", self.LOOK == "windows"),
                         patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True),
-                        patch.object(fb, "open_folder", self.opened.append)):
+                        patch.object(fb, "open_folder", self.opened.append),
+                        patch.object(self.app, "personal_folder",
+                                     lambda name: self.home / name)):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.app.save_settings(self.app.defaults())     # not the first start
@@ -729,7 +739,8 @@ class WindowTests(TempDirs):
         def drive_of(path: Path) -> Path | None:
             inside = Path(path).is_relative_to(volumes) and Path(path) != volumes
             return volumes / Path(path).relative_to(volumes).parts[0] if inside else None
-        for name, function in (("drive_of", drive_of), ("is_connected", Path.is_dir)):
+        for name, function in (("drive_of", drive_of), ("is_connected", Path.is_dir),
+                               ("drive_name", lambda drive: drive.name)):
             patcher = patch.object(self.app, name, function)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -759,7 +770,7 @@ class WindowTests(TempDirs):
                              + exif + data[2:])
 
     def window(self, plan="delay=0.02"):
-        os.environ["FOLDERBUDDY_FAKE_IPHONE_PLAN"] = plan
+        os.environ["FOLDERBUDDY_FAKE_PLAN"] = plan
         window = self.app.Window()
         window.show()
         self.addCleanup(window.close)
@@ -922,7 +933,7 @@ class TestWindow(WindowTests):
         self.photos(self.home / "Downloads" / "iCloud-Fotos", 5)
         self.photos(self.home / "Downloads", 1, start=20)
         window = self.window()
-        window.start.mac.click()
+        window.start.computer.click()
         self.wait_for(lambda: window.screen_name == "DownloadsScreen")
         self.shot("7 Downloads")
         rows = [window.downloads.rows.itemAt(i).widget() for i in range(2)]
@@ -942,7 +953,7 @@ class TestWindow(WindowTests):
     def test_no_downloads(self):
         make(self.home / "Downloads" / "Rechnung.pdf", b"%PDF")
         window = self.window()
-        window.start.mac.click()
+        window.start.computer.click()
         self.wait_until("In „Downloads“ sind keine Fotos")
         self.shot("9 Keine Downloads")
 
@@ -950,7 +961,7 @@ class TestWindow(WindowTests):
         downloads = self.home / "Downloads"
         make(downloads / "iCloud-Fotos.zip.download" / "iCloud-Fotos.zip", b"PK half")
         window = self.window()
-        window.start.mac.click()
+        window.start.computer.click()
         self.wait_until("Der Download läuft noch")
         self.shot("14 Download läuft")
         self.photos(downloads / "Urlaub", 2)
@@ -965,7 +976,7 @@ class TestWindow(WindowTests):
     def test_no_access(self):
         window = self.window()
         with patch.object(sources, "find_downloads", side_effect=PermissionError):
-            window.start.mac.click()
+            window.start.computer.click()
             self.wait_until("FolderBuddy darf den Ordner nicht öffnen")
         window.message.other.click()        # allowed in the meantime
         self.wait_until("In „Downloads“ sind keine Fotos")
@@ -1277,20 +1288,20 @@ class TestWindow(WindowTests):
         self.wait_until("3 Fotos sind jetzt auf dem Mac.")
         # Renamed: just go on with it.
         new = self.dest.rename(self.dest.with_name("Meine 100 % Fotos"))
-        window.show_phone()
+        window.show_device("phone")
         self.wait_until("Alles schon auf dem Mac")
         self.assertEqual(self.app.load_settings()["dest"], str(new))
         self.assertFalse(self.dest.exists())
         # Put somewhere else: ask, instead of copying everything again.
         elsewhere = new.rename(self.home / "Meine 100 % Fotos")
-        window.show_phone()
+        window.show_device("phone")
         self.wait_until("Der Ordner „Meine 100 % Fotos“ ist weg")
         self.shot("15 Ordner weg")
         elsewhere.rename(new)
         self.press_yellow("Noch einmal versuchen")
         self.wait_until("Alles schon auf dem Mac")
         shutil.rmtree(new)
-        window.show_phone()
+        window.show_device("phone")
         self.wait_until("Der Ordner „Meine 100 % Fotos“ ist weg")
         window.message.other.click()        # "Neuen Ordner anfangen"
         self.wait_until("3 neue Fotos")
@@ -1329,8 +1340,8 @@ class TestWindow(WindowTests):
         self.shot("12 Einstellungen")
         self.press_yellow("Speichern")
         self.assertEqual(self.app.load_settings(), {
-            "dest": str(self.dest), "year_suffix": "Mama",
-            "month_style": "number", "copy": True})
+            "dest": str(self.dest), "year_suffix": "Mama", "month_style": "number",
+            "copy": True, "drive": self.app.load_settings()["drive"]})
 
     def test_previews_are_the_right_way_up(self):
         """iPhones store portrait photos lying on their side, plus a note."""

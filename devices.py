@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
-FolderBuddy — photos straight from an iPhone on the cable.
+FolderBuddy — photos straight from a phone or a camera on the cable.
 
-macOS doesn't show an iPhone as a drive. Apple's ImageCaptureCore framework (the
-one behind the "Digitale Bilder" app) can list and copy its photos, though.
+Neither of them shows up as a drive with a path. Apple's ImageCaptureCore can list
+and copy an iPhone's photos (devices_mac.py); on Windows, Windows Portable Devices
+do the same for phones and cameras of all kinds (devices_windows.py).
 
-* `IPhone` is what the app uses: it knows whether a phone is there, what is on
+* `Device` is what the app uses: it knows whether a phone is there, what is on
   it, and saves single files to a folder.
-* `serve()` is the other end. It runs in a small process of its own, talks to
-  ImageCaptureCore (iphone_mac.py) and exchanges one JSON object per line with
-  the app. If Apple's side hangs or crashes, the window doesn't.
+* `serve()` is the other end. It runs in a small process of its own, talks to the
+  operating system and exchanges one JSON object per line with the app. If that
+  side hangs or crashes, the window doesn't.
 
-Nothing in here can delete or change anything on the phone.
+Nothing in here can delete or change anything on a device.
 
-To try the app without an iPhone, or on Windows, point FOLDERBUDDY_FAKE_IPHONE
-at a folder with photos: that folder then plays the iPhone.
+To try the app without a phone, point FOLDERBUDDY_FAKE_PHONE at a folder with
+photos: that folder then plays the phone. FOLDERBUDDY_FAKE_CAMERA does the same for
+a camera, and FOLDERBUDDY_LOOK=windows shows the Windows app on other systems.
 """
 
 from __future__ import annotations
@@ -34,10 +36,14 @@ from typing import Callable
 
 log = logging.getLogger("folderbuddy")
 
-HELPER_FLAG = "--iphone-helper"
-FAKE_FOLDER = "FOLDERBUDDY_FAKE_IPHONE"
+# There are two versions of the app: one for the Mac, one for Windows.
+WINDOWS = os.environ.get("FOLDERBUDDY_LOOK", os.name) in ("nt", "windows")
 
-# States of an IPhone
+HELPER_FLAG = "--device-helper"
+FAKE_FOLDERS = {"phone": "FOLDERBUDDY_FAKE_PHONE", "camera": "FOLDERBUDDY_FAKE_CAMERA"}
+FAKE_PLAN = "FOLDERBUDDY_FAKE_PLAN"
+
+# States of a Device
 NONE = "none"            # no phone on the cable
 LOCKED = "locked"        # phone is there, but locked or not trusted yet
 CONNECTED = "connected"  # phone is there and could be opened
@@ -48,19 +54,21 @@ READY = "ready"          # we have the list of photos
 STALLED_AFTER = 60
 
 
-def available() -> bool:
-    return sys.platform == "darwin" or bool(os.environ.get(FAKE_FOLDER))
+def available(kind: str = "phone") -> bool:
+    return (os.name == "nt" or sys.platform == "darwin" and kind == "phone"
+            or bool(os.environ.get(FAKE_FOLDERS[kind])))
 
 
 @dataclass(frozen=True)
-class PhoneFile:
+class File:
     id: int
     name: str
     size: int
     when: float | None  # capture time as the phone reports it
+    album: str = ""     # Android has one per app: "Kamera", "WhatsApp", …
 
 
-class PhoneGone(Exception):
+class DeviceGone(Exception):
     """The cable was pulled (or the phone went away for another reason)."""
 
 
@@ -68,7 +76,7 @@ class SaveFailed(Exception):
     """One file couldn't be copied; the others may still work."""
 
 
-class PhoneStuck(Exception):
+class DeviceStuck(Exception):
     """The phone is there, but one file after the other fails."""
 
 
@@ -80,28 +88,31 @@ class SaveCancelled(Exception):
 # The app's end
 # ---------------------------------------------------------------------------
 
-class IPhone:
+class Device:
     """`on_change()` is called from a background thread whenever state, name,
     percent or files have changed."""
 
-    def __init__(self, on_change: Callable[[], None] = lambda: None):
+    def __init__(self, on_change: Callable[[], None] = lambda: None,
+                 kind: str = "phone"):
         self.on_change = on_change
+        self.kind = kind        # "phone" or "camera"
         self.state = NONE
         self.name = ""
         self.percent = 0
         self.icloud_photos = False
-        self.files: list[PhoneFile] = []
-        self._by_id: dict[int, PhoneFile] = {}
-        self._by_content: dict[tuple, PhoneFile] = {}
+        self.files: list[File] = []
+        self.albums: list[tuple[str, bool]] = []    # (name, is it in files?)
+        self._by_id: dict[int, File] = {}
+        self._by_content: dict[tuple, File] = {}
         self._process: subprocess.Popen | None = None
         self._answers: queue.Queue[dict] = queue.Queue()
-        self._wanted = False    # the app asked for the photo list
+        self._wanted: dict | None = None    # how the app asked for the photo list
         self._stopping = False
 
     # ------------------------------------------------------ start and stop
 
     def start(self) -> None:
-        if available() and self._process is None and not self._stopping:
+        if available(self.kind) and self._process is None and not self._stopping:
             threading.Thread(target=self._run, daemon=True).start()
 
     def stop(self) -> None:
@@ -115,44 +126,46 @@ class IPhone:
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 process.kill()
 
-    def open(self) -> None:
+    def open(self, albums: list[str] | None = None) -> None:
         """Ask for the list of photos. Until this is called, the app only
         knows that a phone is there."""
-        self._wanted = True
-        self._send({"do": "open"})
+        self._wanted = {"do": "open", "albums": albums}
+        if WINDOWS and self.state == READY:
+            self.state, self.percent = READING, 0   # a Mac keeps the list up to date
+        self._send(self._wanted)
 
-    @staticmethod
-    def _command() -> list[str]:
+    def command(self) -> list[str]:
         if getattr(sys, "frozen", False):  # packaged: the app is its own helper
-            return [sys.executable, HELPER_FLAG]
-        return [sys.executable, str(Path(__file__).resolve()), HELPER_FLAG]
+            return [sys.executable, HELPER_FLAG, self.kind]
+        return [sys.executable, str(Path(__file__).resolve()), HELPER_FLAG, self.kind]
 
     def _run(self) -> None:
         """Background thread: run the helper, restart it should it crash."""
         for attempt in range(5):
             try:
                 self._process = subprocess.Popen(
-                    self._command(), stdin=subprocess.PIPE,
+                    self.command(), stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     text=True, encoding="utf-8", bufsize=1,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             except OSError as e:
-                log.error("iPhone-Helfer startet nicht: %s", e)
+                log.error("Helfer (%s) startet nicht: %s", self.kind, e)
                 return
             if self._wanted:
-                self._send({"do": "open"})
+                self._send(self._wanted)
             for line in self._process.stdout:
                 try:
                     self._handle(json.loads(line))
                 except (ValueError, KeyError, TypeError) as e:
-                    log.warning("Unverständliche Antwort vom iPhone-Helfer: %s (%r)",
-                                e, line[:200])
+                    log.warning("Unverständliche Antwort vom Helfer (%s): %s (%r)",
+                                self.kind, e, line[:200])
             code = self._process.wait()
             self._process.stdout.close()
             self._handle({"type": "gone"})
             if self._stopping:
                 return
-            log.warning("iPhone-Helfer beendet (Code %s), starte ihn neu", code)
+            log.warning("Helfer (%s) beendet mit Code %s, starte ihn neu",
+                        self.kind, code)
             time.sleep(1 + attempt)
 
     def _send(self, message: dict) -> None:
@@ -168,18 +181,19 @@ class IPhone:
             self._answers.put(message)
             return
         if kind == "log":
-            log.info("iPhone: %s", message["text"])
+            log.info("%s: %s", self.kind, message["text"])
             return
         if kind == "device":
-            self.name = message["name"] or "iPhone"
+            self.name = message["name"]
             self.state = LOCKED if message["locked"] else CONNECTED
         elif kind == "reading":
             self.state, self.percent = READING, message["percent"]
         elif kind == "ready":
-            self.files = [PhoneFile(*f) for f in message["files"]]
+            self.files = [File(*f) for f in message["files"]]
             self._by_id = {f.id: f for f in self.files}
             self._by_content = {(f.name, f.size, f.when): f for f in self.files}
             self.icloud_photos = message["icloud"]
+            self.albums = [tuple(a) for a in message.get("albums", ())]
             self.state = READY
         elif kind == "gone":
             if self.state == NONE:
@@ -187,12 +201,13 @@ class IPhone:
             self.state, self.name, self.percent = NONE, "", 0
             self.files = []
             self._answers.put(message)
-        log.info("iPhone: %s %s", self.state, self.name)
+        if kind != "reading" or not self.percent:
+            log.info("%s: %s %s", self.kind, self.state, self.name)
         self.on_change()
 
     # ---------------------------------------------------------------- copy
 
-    def save(self, file: PhoneFile, folder: Path,
+    def save(self, file: File, folder: Path,
              on_bytes: Callable[[int], None] | None = None,
              cancelled: Callable[[], bool] | None = None) -> list[Path]:
         """Copy one file from the phone into an empty folder and wait for it."""
@@ -201,12 +216,12 @@ class IPhone:
                 raise SaveCancelled
             time.sleep(0.1)
         if self.state == NONE:
-            raise PhoneGone
+            raise DeviceGone
         # The phone may have been listed again since the app got hold of `file`.
         if self._by_id.get(file.id) != file:
             file = self._by_content.get((file.name, file.size, file.when))
             if file is None:
-                raise SaveFailed("Das Foto ist nicht mehr auf dem iPhone.")
+                raise SaveFailed("Die Datei ist nicht mehr da.")
         while not self._answers.empty():  # leftovers of a cancelled copy
             self._answers.get_nowait()
         self._send({"do": "save", "id": file.id, "to": str(folder)})
@@ -221,10 +236,10 @@ class IPhone:
             except queue.Empty:
                 if time.monotonic() - last_sign > STALLED_AFTER:
                     self._send({"do": "cancel"})
-                    raise SaveFailed("Das iPhone antwortet nicht mehr.")
+                    raise SaveFailed("Es kommt keine Antwort mehr.")
                 continue
             if answer["type"] == "gone":
-                raise PhoneGone
+                raise DeviceGone
             if answer["id"] != file.id:
                 continue
             last_sign = time.monotonic()
@@ -247,6 +262,7 @@ class IPhone:
 
 def serve() -> int:
     """Runs in the helper process until the app closes our stdin."""
+    kind = "camera" if "camera" in sys.argv else "phone"
     out = os.fdopen(os.dup(1), "w", encoding="utf-8", buffering=1)
     commands: queue.Queue[dict] = queue.Queue()
 
@@ -264,22 +280,28 @@ def serve() -> int:
             commands.put({"do": "quit"})
 
     threading.Thread(target=read_commands, daemon=True).start()
-    fake = os.environ.get(FAKE_FOLDER)
-    if fake:
-        phone = FakePhone(Path(fake), send)
+    fake = os.environ.get(FAKE_FOLDERS[kind])
+    plan = dict(part.split("=", 1) for part in
+                os.environ.get(FAKE_PLAN, "").split(",") if "=" in part)
+    if WINDOWS:
+        import devices_windows
+        phone = devices_windows.connect(
+            send, kind, devices_windows.FolderDevice(Path(fake), plan) if fake else None)
+    elif fake:
+        phone = FakePhone(Path(fake), send, plan)
     else:
-        import iphone_mac
-        phone = iphone_mac.connect(send)
+        import devices_mac
+        phone = devices_mac.connect(send)
 
     while True:
-        phone.wait(0.05)  # lets ImageCaptureCore deliver its messages
+        phone.wait(0.05)  # does some work, or lets macOS deliver its messages
         while not commands.empty():
             command = commands.get()
             if command["do"] == "quit":
                 phone.close()
                 return 0
             if command["do"] == "open":
-                phone.open()
+                phone.open(command["albums"])
             elif command["do"] == "save":
                 phone.save(command["id"], command["to"])
             elif command["do"] == "cancel":
@@ -288,7 +310,7 @@ def serve() -> int:
 
 class FakePhone:
     """A folder that behaves like an iPhone on the cable, for tests and for
-    trying out the app. FOLDERBUDDY_FAKE_IPHONE_PLAN can list what happens:
+    trying out the app for the Mac. FOLDERBUDDY_FAKE_PLAN can list what happens:
 
         delay=0.5     seconds between plugging in, unlocking, listing
         unplug=3      pull the cable after three files
@@ -296,11 +318,8 @@ class FakePhone:
         icloud=1      iCloud Photos is switched on
     """
 
-    def __init__(self, folder: Path, send: Callable[..., None]):
+    def __init__(self, folder: Path, send: Callable[..., None], plan: dict[str, str]):
         self.folder, self.send = folder, send
-        plan = dict(part.split("=", 1) for part in
-                    os.environ.get("FOLDERBUDDY_FAKE_IPHONE_PLAN", "").split(",")
-                    if "=" in part)
         self.delay = float(plan.get("delay", 0.5))
         self.unplug = int(plan.get("unplug", 0))
         self.fail = plan.get("fail", "")
@@ -323,7 +342,7 @@ class FakePhone:
         for action in due:
             action()
 
-    def open(self) -> None:
+    def open(self, _albums=None) -> None:
         if self.paths or not self.present:
             return
         self.paths = sorted(p for p in self.folder.rglob("*") if p.is_file())

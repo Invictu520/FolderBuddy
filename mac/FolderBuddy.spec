@@ -11,7 +11,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     datas=[(str(ROOT / "pictures"), "pictures"),
            (str(ROOT / "exiftool"), "exiftool")],
-    hiddenimports=["iphone_mac", "ImageCaptureCore", "Foundation", "AppKit"],
+    hiddenimports=["devices_mac", "ImageCaptureCore", "Foundation", "AppKit"],
     excludes=["tkinter", "tqdm", "numpy", "PIL", "PySide6.QtNetwork",
               "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtOpenGL"],
 )

@@ -35,13 +35,13 @@ For people who want their photos on the Mac or on an external drive, and nothing
 
 **iCloud:** if the iPhone saves space with "iPhone-Speicher optimieren", some originals exist only in the cloud and can't come over the cable. Download those at icloud.com and use the folder option.
 
-**Try it without an iPhone** (also on Windows): `pip install PySide6-Essentials`, set `FOLDERBUDDY_FAKE_IPHONE` to a folder with photos, then `python app.py`.
+**Try it without an iPhone** (also on Windows): `pip install PySide6-Essentials`, set `FOLDERBUDDY_FAKE_PHONE` to a folder with photos, then `python app.py`.
 
 | File | What it does |
 |---|---|
 | `app.py` | The window |
 | `sources.py` | iPhone, folder and ZIP file; finds out what's new |
-| `iphone.py`, `iphone_mac.py` | Access to the iPhone through Apple's ImageCaptureCore |
+| `iphone.py`, `devices_mac.py` | Access to the iPhone through Apple's ImageCaptureCore |
 | `main.py` | Sorting, duplicate check, safe copying (shared with everything below) |
 | `mac/` | Build scripts and the script that draws the pictures |
 

@@ -1,8 +1,9 @@
 """
-FolderBuddy — where new photos come from: the iPhone, a folder, or a ZIP file.
+FolderBuddy — where new photos come from: a phone or camera on the cable, a memory
+card, a folder, or a ZIP file.
 
-All three look the same to the app. A source lists its photos (`items`) and
-hands them over one by one (`fetch`). `check()` compares that list with what is
+They all look the same to the app. A source lists its photos (`items`) and hands
+them over one by one (`fetch`). `check()` compares that list with what is
 already in the destination, `transfer()` brings over the rest in small batches,
 so a pulled cable or a full disk never costs more than the current photo.
 
@@ -27,13 +28,14 @@ from itertools import islice
 from pathlib import Path
 from typing import Callable
 
-import iphone
+import devices
 import main as fb
 
 log = logging.getLogger("folderbuddy")
 
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".hevc", ".webm", ".3gp",
                     ".wmv", ".m4v", ".mts", ".m2ts"}
+RAW_EXTENSIONS = {".cr2", ".cr3", ".nef", ".arw", ".dng", ".rw2", ".orf", ".raf"}
 
 # A batch is sorted into the destination as soon as it has this many files or
 # bytes.
@@ -74,11 +76,25 @@ def is_video(name: str) -> bool:
     return os.path.splitext(name)[1].lower() in VIDEO_EXTENSIONS
 
 
+def is_raw(name: str) -> bool:
+    return os.path.splitext(name)[1].lower() in RAW_EXTENSIONS
+
+
 def is_too_much(folder: Path) -> bool:
     """The home folder or the whole disk: they are full of icons and other
     pictures that nobody wants among their photos."""
     folder, home = folder.resolve(), Path.home().resolve()
-    return (folder == home or folder in home.parents or folder == home / "Library"
+    if folder == home or folder in home.parents:
+        return True
+    if os.name == "nt":
+        import system_windows as windows
+        if folder == folder.parent:
+            return windows.is_built_in(folder)
+        system = {os.environ.get(name) for name in (
+            "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")}
+        return (folder == home / "AppData" or home / "AppData" in folder.parents
+                or any(s and Path(s) in (folder, *folder.parents) for s in system))
+    return (folder == home / "Library"
             or str(folder) in ("/Applications", "/Library", "/System", "/Volumes"))
 
 
@@ -90,7 +106,7 @@ def is_too_much(folder: Path) -> bool:
 class Item:
     name: str
     size: int
-    ref: object                     # Path, ZipInfo or PhoneFile
+    ref: object                     # Path, ZipInfo or File
     mtime: float | None = None      # file date the copy will have
     taken: float | None = None      # capture time (only the phone knows it)
 
@@ -98,7 +114,8 @@ class Item:
 class FolderSource:
     """Photos that are ordinary files on this computer."""
 
-    is_phone = False
+    is_device = False       # does it take a cable and devices.py?
+    kind = ""               # "phone" or "camera"
 
     def __init__(self, paths: list[Path], title: str, keep_originals: bool = True):
         self.paths = paths
@@ -140,11 +157,55 @@ class FolderSource:
                 result.append(Item(path.name, stat.st_size, path, stat.st_mtime))
         return result
 
+    def is_gone(self) -> bool:
+        return False
+
+
+# What a camera puts next to its photos, for itself
+_CARD_NOISE = {".thm", ".lrv", ".xmp", ".xml", ".ctg", ".dat", ".db", ".ini", ".txt"}
+
+
+class CardSource(FolderSource):
+    """The memory card of a camera, in a card reader or still in the camera.
+
+    What is on it stays there. The camera keeps lists of its files and gets
+    confused when some of them are missing; its own menu is the place to empty it.
+    """
+
+    kind = "camera"
+
+    def __init__(self, cards: list[Path], paths: list[Path], others: list[str]):
+        super().__init__(paths, "Kamera")
+        self.cards, self.others = cards, others
+
+    @classmethod
+    def from_cards(cls, cards: list[Path],
+                   cancelled: Callable[[], bool] = lambda: False) -> "CardSource":
+        paths, others = [], []
+        for card in cards:
+            for name in ("DCIM", "MP_ROOT", "PRIVATE", "M4ROOT"):
+                for path in fb.walk_files(card / name):
+                    if cancelled():
+                        raise fb.Cancelled
+                    if is_media(path.name):
+                        paths.append(path)
+                    elif name == "DCIM" and path.suffix.lower() not in _CARD_NOISE:
+                        others.append(path.name)
+        return cls(cards, paths, others)
+
+    def unknown(self) -> list[str]:
+        """Files that stay on the card because we don't know their type."""
+        return self.others
+
+    def is_gone(self) -> bool:
+        return not all(os.path.isdir(card) for card in self.cards)
+
 
 class ZipSource:
     """A download from iCloud or Google that is still zipped."""
 
-    is_phone = False
+    is_device = False
+    kind = ""
 
     def __init__(self, path: Path):
         self.path = path
@@ -153,8 +214,8 @@ class ZipSource:
     def items(self) -> list[Item]:
         try:
             with zipfile.ZipFile(self.path) as archive:
-                return [Item(os.path.basename(info.filename), info.file_size, info,
-                             self._mtime(info))
+                return [Item(fb.safe_name(os.path.basename(info.filename)),
+                             info.file_size, info, self._mtime(info))
                         for info in archive.infolist()
                         if not info.is_dir() and info.file_size
                         and is_media(info.filename)
@@ -190,25 +251,26 @@ class ZipSource:
         except RuntimeError as e:  # zipfile's way of saying "needs a password"
             raise BadSource("Diese ZIP-Datei ist mit einem Passwort geschützt.") from e
         except (zipfile.BadZipFile, zlib.error, EOFError) as e:
-            raise iphone.SaveFailed(f"in der ZIP-Datei beschädigt ({e})") from e
+            raise devices.SaveFailed(f"in der ZIP-Datei beschädigt ({e})") from e
         if item.mtime is not None:
             os.utime(target, (item.mtime, item.mtime))
         return [target]
 
 
-class PhoneSource:
-    """An iPhone on the cable."""
+class DeviceSource:
+    """A phone or camera on the cable."""
 
-    is_phone = True
-    title = "iPhone"
+    is_device = True
 
-    def __init__(self, phone: iphone.IPhone):
-        self.phone = phone
+    def __init__(self, device: devices.Device):
+        self.device = device
+        self.kind = device.kind
+        self.title = device.name
         self.failed_in_a_row = 0
 
     def items(self) -> list[Item]:
         return [Item(f.name, f.size, f, f.when, f.when)
-                for f in self.phone.files if is_media(f.name)]
+                for f in self.device.files if is_media(f.name)]
 
     def unknown(self) -> list[str]:
         """Files that stay on the phone because we don't know their type.
@@ -216,8 +278,9 @@ class PhoneSource:
         Without the .AAE files: they only say how a photo was edited, and the
         edited photo itself is on the phone as well.
         """
-        return [f.name for f in self.phone.files if not is_media(f.name)
-                and not f.name.lower().endswith((".aae", ".plist", ".xmp"))]
+        noise = {".aae", ".plist"} | _CARD_NOISE
+        return [f.name for f in self.device.files if not is_media(f.name)
+                and os.path.splitext(f.name)[1].lower() not in noise]
 
     def fetch(self, item: Item, folder: Path,
               on_bytes: Callable[[int], None] | None = None,
@@ -225,13 +288,13 @@ class PhoneSource:
         attempts = 0
         while True:
             try:
-                saved = self.phone.save(item.ref, folder, on_bytes, cancelled)
+                saved = self.device.save(item.ref, folder, on_bytes, cancelled)
                 break
-            except iphone.SaveCancelled:
+            except devices.SaveCancelled:
                 raise fb.Cancelled from None
-            except iphone.SaveFailed as e:
+            except devices.SaveFailed as e:
                 log.warning("%s: %s", item.name, e)
-                if self.phone.state == iphone.LOCKED:
+                if self.device.state == devices.LOCKED:
                     self._wait_until_unlocked(cancelled)
                     continue
                 attempts += 1
@@ -241,7 +304,7 @@ class PhoneSource:
                 self.failed_in_a_row += 1
                 if self.failed_in_a_row == 3:
                     self.failed_in_a_row = 0
-                    raise iphone.PhoneStuck from e
+                    raise devices.DeviceStuck from e
                 raise
         self.failed_in_a_row = 0
         if item.taken:  # for the few files without a capture date inside
@@ -250,13 +313,13 @@ class PhoneSource:
         return [p for p in saved if is_media(p.name)]
 
     def _wait_until_unlocked(self, cancelled: Callable[[], bool] | None) -> None:
-        while self.phone.state == iphone.LOCKED:
+        while self.device.state == devices.LOCKED:
             if cancelled is not None and cancelled():
                 raise fb.Cancelled
             time.sleep(0.2)
 
 
-Source = FolderSource | ZipSource | PhoneSource
+Source = FolderSource | CardSource | ZipSource | DeviceSource
 
 
 # ---------------------------------------------------------------------------
@@ -266,21 +329,28 @@ Source = FolderSource | ZipSource | PhoneSource
 @dataclass
 class Check:
     new: list[Item] = field(default_factory=list)
-    known: int = 0      # photos (not files) that are already there
-    photos: int = 0
-    videos: int = 0
-    bytes: int = 0
+    old: list[Item] = field(default_factory=list)   # already there
+
+    def __post_init__(self) -> None:
+        self.photos, self.videos = count_media(self.new)
+        self.known = sum(count_media(self.old))     # photos, not files
+        self.bytes = sum(i.size for i in self.new)
 
     @property
     def total(self) -> int:
         return self.photos + self.videos
+
+    def only(self, albums: set[str]) -> "Check":
+        """The same, but just for these albums of a phone."""
+        return Check(*([i for i in items if i.ref.album in albums]
+                       for items in (self.new, self.old)))
 
 
 def count_media(items: list[Item]) -> tuple[int, int]:
     """(photos, videos) as a person would count them.
 
     A Live Photo is a photo plus a three-second video of the same name; that
-    is one photo.
+    is one photo. So is a raw file with the JPEG that the camera made of it.
     """
     photos: dict[str, list[Item]] = defaultdict(list)
     for item in items:
@@ -295,8 +365,12 @@ def count_media(items: list[Item]) -> tuple[int, int]:
                    or abs(video.taken - photo.taken) < 10
                    for photo in photos.get(stem.lower(), []))
 
+    def pictures(same_name: list[Item]) -> int:
+        raw = sum(is_raw(i.name) for i in same_name)
+        return max(raw, len(same_name) - raw)
+
     videos = [i for i in items if is_video(i.name) and not is_live_photo(i)]
-    return sum(len(p) for p in photos.values()), len(videos)
+    return sum(map(pictures, photos.values())), len(videos)
 
 
 def _crc32(path: Path) -> int | None:
@@ -310,6 +384,19 @@ def _crc32(path: Path) -> int | None:
     return crc
 
 
+def _same_ends(a: Path, b: Path, length: int = 1 << 16) -> bool:
+    """The first and last 64 KB: date, exposure, and the end of the picture."""
+    try:
+        with open(a, "rb") as one, open(b, "rb") as other:
+            if one.read(length) != other.read(length):
+                return False
+            for file in (one, other):
+                file.seek(max(0, file.seek(0, os.SEEK_END) - length))
+            return one.read() == other.read()
+    except OSError:
+        return False
+
+
 def check(source: Source, importer: fb.Importer,
           cancelled: Callable[[], bool] | None = None) -> Check:
     """Which photos of this source aren't in the destination yet?
@@ -317,8 +404,11 @@ def check(source: Source, importer: fb.Importer,
     Name and size alone don't prove it's the same photo: cameras reuse names
     after 9999 pictures and some pad all files to the same few sizes. So the
     file date has to match as well; if it doesn't, the contents decide. Files on
-    an iPhone have no padding, there name and size are enough, and nothing has
-    to come over the cable just to be compared.
+    a phone have no padding, there name and size are enough, and nothing has to
+    come over the cable just to be compared.
+
+    Memory cards store dates without saying whether it was summer time. After the
+    clocks have changed, Windows takes all of them to be an hour off.
     """
     def plain(name: str) -> str:
         # Some drives return "ä" as "a" plus two dots.
@@ -336,12 +426,16 @@ def check(source: Source, importer: fb.Importer,
 
     def is_there(item: Item) -> bool:
         candidates = there.get((plain(item.name), item.size), [])
-        if source.is_phone:
+        if source.kind == "phone":
             return bool(candidates)
-        if item.mtime is not None and any(
-                abs(importer.cache.entries[rel].mtime - item.mtime) < 3
-                for rel in candidates):
-            return True
+        for rel in candidates if item.mtime is not None else ():
+            hours, rest = divmod(abs(importer.cache.entries[rel].mtime - item.mtime)
+                                 + 3, 3600)
+            if rest < 6 and (hours == 0 or hours == 1 and (
+                    source.is_device
+                    or isinstance(item.ref, Path)
+                    and _same_ends(importer.dest / rel, item.ref))):
+                return True
         # The checksum is in the ZIP's table of contents: no need to unpack.
         return isinstance(item.ref, zipfile.ZipInfo) and any(
             _crc32(importer.dest / rel) == item.ref.CRC for rel in candidates)
@@ -382,9 +476,7 @@ def check(source: Source, importer: fb.Importer,
                 by_size[item.size].append(item.ref)
         new.append(item)
 
-    photos, videos = count_media(new)
-    return Check(new, sum(count_media(known)), photos, videos,
-                 sum(i.size for i in new))
+    return Check(new, known)
 
 
 # ---------------------------------------------------------------------------
@@ -459,9 +551,9 @@ def transfer(source: Source, items: list[Item], importer: fb.Importer,
                        on_file, cancelled)
     except fb.Cancelled:
         result.ended = "cancelled"
-    except iphone.PhoneGone:
+    except devices.DeviceGone:      # also a memory card that was taken out
         result.ended = "unplugged"
-    except iphone.PhoneStuck:
+    except devices.DeviceStuck:
         result.ended = "stuck"
     except OSError:
         if not importer.dest.is_dir():
@@ -483,6 +575,8 @@ def _from_folder(source, items, importer, progress, on_bytes, on_file, cancelled
     by_path = {item.ref: item for item in items}
 
     def done(src: Path, outcome: str, target: Path | None) -> None:
+        if outcome == "error" and source.is_gone():
+            raise devices.DeviceGone
         progress.files += 1
         on_file(by_path[src], outcome, target)
 
@@ -494,7 +588,7 @@ def _from_folder(source, items, importer, progress, on_bytes, on_file, cancelled
 
 
 def _from_afar(source, items, importer, result, progress, on_bytes, on_file, cancelled):
-    """iPhone and ZIP: copy to a temporary folder first, then sort in."""
+    """Phone and ZIP: copy to a temporary folder first, then sort in."""
     with tempfile.TemporaryDirectory(prefix="FolderBuddy-") as tmp:
         batch: dict[Path, Item] = {}
         batch_bytes = 0
@@ -519,7 +613,7 @@ def _from_afar(source, items, importer, result, progress, on_bytes, on_file, can
                 try:
                     for path in source.fetch(item, folder, on_bytes, cancelled):
                         batch[path] = item
-                except iphone.SaveFailed as e:
+                except devices.SaveFailed as e:
                     result.failed.append(f"{item.name}: {e}")
                 progress.files += 1
                 progress.bytes = before + item.size

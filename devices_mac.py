@@ -1,7 +1,7 @@
 """
 FolderBuddy — the part that talks to Apple's ImageCaptureCore (macOS only).
 
-Runs in the helper process started by iphone.py. ImageCaptureCore finds the
+Runs in the helper process started by devices.py. ImageCaptureCore finds the
 phone, opens a session, lists its photos and copies them; it reports everything
 by calling methods of a "delegate" object, here `PhoneWatcher`. Method names with
 underscores are Objective-C messages, so they have to stay exactly as they are.
@@ -67,7 +67,7 @@ class PhoneWatcher(NSObject):
         self.timer = None
         return self
 
-    # --------------------------------------------- called by iphone.serve()
+    # --------------------------------------------- called by devices.serve()
 
     @objc.python_method
     def start(self):
@@ -89,7 +89,7 @@ class PhoneWatcher(NSObject):
                 NSDefaultRunLoopMode, NSDate.dateWithTimeIntervalSinceNow_(seconds))
 
     @objc.python_method
-    def open(self):
+    def open(self, _albums=None):
         self.wanted = True
         self.open_session()
 

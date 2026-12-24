@@ -1,0 +1,63 @@
+# Builds FolderBuddy-Setup.exe on one of GitHub's Windows machines and tries it out
+# there. Result: github.com/<you>/FolderBuddy -> Actions -> newest run -> Artifacts
+name: Windows app
+
+on:
+  push:
+    branches: [main, mac-app]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:    # a newer push replaces the older build
+  group: windows-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Build
+        run: windows/build.ps1
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FolderBuddy-Windows
+          path: dist/FolderBuddy-Setup.exe
+      - name: Tests for sorting, sources, phones and drives
+        run: >
+          python -X faulthandler -m unittest -v test_main test_app.TestDates
+          test_app.TestSources test_app.TestIPhone test_windows.TestWatcher
+          test_windows.TestCards test_windows.TestDrivesOnWindows
+          test_windows.TestWindowsItself
+      - name: Tests for the window
+        run: >
+          python -X faulthandler -m unittest -v test_windows.TestWindowsLook
+          test_windows.TestWindowOnDrives test_app.TestWindow
+        env:
+          FOLDERBUDDY_SCREENSHOTS: screenshots
+      - name: Try the finished app
+        if: always()
+        run: windows/try_app.ps1
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: screenshots-windows
+          path: screenshots
+      - name: Pictures for the log
+        if: always() && contains(github.event.head_commit.message, '[pictures]')
+        run: |
+          python -m pip install --quiet pillow
+          python -c "
+          import base64, io, pathlib
+          from PIL import Image
+          for f in sorted(pathlib.Path('screenshots').glob('*.png')):
+              i = Image.open(f).convert('RGB'); i.thumbnail((900, 900)); b = io.BytesIO(); i.save(b, 'JPEG', quality=60)
+              print('PICTURE', f.name.encode('ascii', 'replace').decode(), base64.b64encode(b.getvalue()).decode())
+          "

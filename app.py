@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """
-FolderBuddy — the simple app.
+FolderBuddy — the simple app, for the Mac and for Windows.
 
 For people who want their photos on the computer and nothing else: say where the
-photos are (iPhone or folder), press the yellow button, done. Everything that
-needs a decision has a sensible default; whoever sets up the computer can change
-it under "Einstellungen".
+photos are (phone, camera or folder), press the yellow button, done. Everything
+that needs a decision has a sensible default; whoever sets up the computer can
+change it under "Einstellungen".
 
 Two rules for the window:
 * The yellow button is always the next step. There is never more than one.
 * No screen asks for something that the program can find out by itself.
 
-The work is done by sources.py (iPhone, folder, ZIP) and main.py (sorting).
+The work is done by sources.py (phone, camera, folder, ZIP) and main.py (sorting).
+What only Windows can tell is in system_windows.py.
 
     python app.py                      the window
     python app.py --check              is everything there that the app needs?
@@ -22,34 +23,38 @@ from __future__ import annotations
 
 import sys
 
-import iphone
+import devices
 
-# The packaged app starts itself a second time as the iPhone helper. That one
-# must not load the window code.
-if __name__ == "__main__" and iphone.HELPER_FLAG in sys.argv:
-    sys.exit(iphone.serve())
+# The packaged app starts itself a second time as the helper that talks to the
+# phone. That one must not load the window code.
+if __name__ == "__main__" and devices.HELPER_FLAG in sys.argv:
+    sys.exit(devices.serve())
 
 import html
+import json
 import logging
 import logging.handlers
 import os
 import platform
 import random
 import re
+import struct
 import subprocess
 import tempfile
 import threading
 import time
+from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import (QEasingCurve, QLibraryInfo, QLocale, QObject,
-                            QPointF, QRectF, QSize, Qt, QTimer,
+from PySide6.QtCore import (QBuffer, QByteArray, QEasingCurve, QLibraryInfo, QLocale,
+                            QObject, QPointF, QRectF, QSize, Qt, QTimer,
                             QTranslator, QVariantAnimation, Signal, Slot)
 from PySide6.QtGui import (QAction, QColor, QFont, QFontDatabase, QIcon, QImage,
                            QImageReader, QKeySequence, QPainter, QPainterPath,
-                           QPen, QPixmap, QShortcut)
+                           QPen, QPixmap, QShortcut, QTransform)
 from PySide6.QtWidgets import (QAbstractButton, QApplication, QCheckBox,
                                QComboBox, QFileDialog, QGridLayout,
                                QHBoxLayout, QLabel, QLineEdit, QMainWindow,
@@ -59,7 +64,10 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QCheckBox,
 import main as fb
 import sources
 
-__version__ = "1.3.0"
+if os.name == "nt":
+    import system_windows as windows
+
+__version__ = "1.4.0"
 
 log = fb.log
 
@@ -127,8 +135,40 @@ QCheckBox::indicator:focus { border-color: #123C65; background: #FFF3D4; }
 
 
 # ---------------------------------------------------------------------------
+# Words
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Words:
+    """What a phone or camera is called in a sentence."""
+    the: str        # das iPhone
+    on: str         # auf dem iPhone
+    your: str       # dein iPhone
+
+
+def words(kind: str) -> Words:
+    if kind == "camera":
+        return Words("die Kamera", "auf der Kamera", "deine Kamera")
+    name = "Handy" if devices.WINDOWS else "iPhone"
+    return Words(f"das {name}", f"auf dem {name}", f"dein {name}")
+
+
+def computer() -> str:
+    return "PC" if devices.WINDOWS else "Mac"
+
+
+def capital(text: str) -> str:
+    return text[:1].upper() + text[1:]
+
+
+# ---------------------------------------------------------------------------
 # Settings, log, small helpers
 # ---------------------------------------------------------------------------
+
+def personal_folder(name: str) -> Path:
+    """Where this computer keeps "Pictures" or "Downloads"."""
+    return windows.known_folder(name) if os.name == "nt" else Path.home() / name
+
 
 def data_folder() -> Path:
     if sys.platform == "darwin":
@@ -145,10 +185,11 @@ def log_folder() -> Path:
 
 def defaults() -> dict:
     return {
-        "dest": str(Path.home() / "Pictures" / "Fotos"),
+        "dest": str(personal_folder("Pictures") / "Fotos"),
         "year_suffix": "",
         "month_style": "german",
         "copy": True,       # photos in folders stay where they are
+        "drive": "",        # Windows only, see system_windows.py
     }
 
 
@@ -160,10 +201,14 @@ def load_settings() -> dict:
         settings.update({k: saved[k] for k in settings if k != "dest" or saved[k]})
     if not Path(settings["dest"]).expanduser().is_absolute():
         settings["dest"] = defaults()["dest"]
+    if os.name == "nt":
+        windows.expect(Path(settings["dest"]), settings["drive"])
     return settings
 
 
 def save_settings(settings: dict) -> None:
+    if os.name == "nt" and windows.is_connected(Path(Path(settings["dest"]).anchor)):
+        settings["drive"] = windows.remember(Path(settings["dest"]))
     data_folder().mkdir(parents=True, exist_ok=True)
     fb.save_settings(settings, data_folder() / "folderbuddy.ini")
 
@@ -171,6 +216,25 @@ def save_settings(settings: dict) -> None:
 def is_set_up() -> bool:
     """Has anybody said yet where the photos should go?"""
     return (data_folder() / "folderbuddy.ini").is_file()
+
+
+def load_choices() -> dict:
+    """What somebody has picked on the way, e.g. {"albums": {"WhatsApp": False}}.
+    Nothing to configure, just what is offered first the next time."""
+    try:
+        choices = json.loads((data_folder() / "choices.json").read_text("utf-8"))
+        return choices if isinstance(choices, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_choices(**changes) -> None:
+    try:
+        data_folder().mkdir(parents=True, exist_ok=True)
+        (data_folder() / "choices.json").write_text(
+            json.dumps(load_choices() | changes, ensure_ascii=False), "utf-8")
+    except OSError as e:
+        log.warning("Kann mir die Auswahl nicht merken: %s", e)
 
 
 def in_use_file() -> Path:
@@ -203,6 +267,26 @@ def renamed(dest: Path) -> Path | None:
     return found[0] if len(found) == 1 else None
 
 
+def style_in(dest: Path) -> dict:
+    """How the photos in there have been sorted so far. Whoever has 2025_Mama/March
+    doesn't want 2026/01_Januar next to it."""
+    suffixes, styles = Counter(), Counter()
+    names = {fb.month_folder_name(month, style): style for month in range(1, 13)
+             for style in fb.MONTH_STYLES}      # "March", "03_March" or "03_März"
+    try:
+        for year in dest.iterdir():
+            match = re.fullmatch(r"(?:19|20)\d\d(?:_(.+))?", year.name)
+            months = [names[folder.name] for folder in year.iterdir()
+                      if folder.name in names] if match and year.is_dir() else []
+            if months:
+                suffixes[match[1] or ""] += 1
+                styles.update(months)
+    except OSError as e:
+        log.info("Kann nicht nachsehen, wie %s sortiert ist: %s", dest, e)
+    return ({"year_suffix": suffixes.most_common(1)[0][0],
+             "month_style": styles.most_common(1)[0][0]} if styles else {})
+
+
 def start_logging() -> None:
     log_folder().mkdir(parents=True, exist_ok=True)
     handler = logging.handlers.RotatingFileHandler(
@@ -214,13 +298,18 @@ def start_logging() -> None:
     sys.excepthook = lambda *exc: log.critical("Unerwarteter Fehler", exc_info=exc)
 
 
-# What the German Finder calls the standard folders
-FINDER_NAMES = {"Pictures": "Bilder", "Desktop": "Schreibtisch",
-                "Documents": "Dokumente", "Movies": "Filme"}
+def german_name(folder: str) -> str:
+    """What Finder and Explorer call the standard folders."""
+    return {"Pictures": "Bilder", "Documents": "Dokumente", "Movies": "Filme",
+            "Desktop": "Desktop" if devices.WINDOWS else "Schreibtisch"
+            }.get(folder, folder)
 
 
 def drive_of(path: Path) -> Path | None:
-    """/Volumes/Backup for everything on an external drive, otherwise None."""
+    """/Volumes/Backup for everything on an external drive, otherwise None. On
+    Windows it's something like E:\\."""
+    if os.name == "nt":
+        return windows.drive_of(path)
     parts = path.parts
     if sys.platform == "darwin" and len(parts) > 2 and parts[1] == "Volumes":
         drive = Path(*parts[:3])
@@ -229,18 +318,30 @@ def drive_of(path: Path) -> Path | None:
     return None
 
 
+def drive_name(drive: Path) -> str:
+    return windows.name_of(drive) if os.name == "nt" else drive.name
+
+
 def is_connected(drive: Path) -> bool:
     """The folder alone doesn't mean anything: macOS creates it a moment before
     the drive is ready, and sometimes leaves it behind."""
+    if os.name == "nt":
+        return windows.is_connected(drive)
     return os.path.ismount(drive)
 
 
 def is_read_only(drive: Path) -> bool:
     """Macs can read drives with the Windows format NTFS, but not write to them."""
+    if os.name == "nt":
+        return windows.is_read_only(drive)
     try:
         return bool(os.statvfs(drive).f_flag & os.ST_RDONLY)
-    except (AttributeError, OSError):   # Windows doesn't have it
+    except OSError:
         return False
+
+
+def may_write(folder: Path) -> bool:
+    return windows.may_write(folder) if os.name == "nt" else os.access(folder, os.W_OK)
 
 
 class StillInUse(Exception):
@@ -253,30 +354,48 @@ def eject(drive: Path) -> None:
         if not is_connected(drive):
             return
         try:
-            result = subprocess.run(["/usr/sbin/diskutil", "eject", str(drive)],
-                                    capture_output=True, text=True, timeout=120)
+            if os.name == "nt":
+                windows.eject(drive)
+                if windows.wait_until_gone(drive):
+                    return
+                problem = "Das Laufwerk ist immer noch da."
+            else:
+                result = subprocess.run(["/usr/sbin/diskutil", "eject", str(drive)],
+                                        capture_output=True, text=True, timeout=120)
+                if result.returncode == 0:
+                    return
+                problem = (result.stdout + result.stderr).strip()
         except subprocess.TimeoutExpired as e:
             raise StillInUse from e
-        if result.returncode == 0:
-            return
-        # Often it's just macOS having a look at the new files.
-        log.warning("Auswerfen: %s", (result.stdout + result.stderr).strip())
+        except OSError as e:
+            problem = str(e)
+        # Often it's just the system having a look at the new files.
+        log.warning("Auswerfen: %s", problem)
         time.sleep(pause)
     raise StillInUse
+
+
+def camera_cards(not_this: Path | None) -> list[Path]:
+    """Memory cards from a camera, for example E:\\. The app for the Mac doesn't
+    offer them. FOLDERBUDDY_FAKE_CARD is a folder that stands in for one."""
+    fake = os.environ.get("FOLDERBUDDY_FAKE_CARD")
+    if fake:
+        return [Path(fake)] if os.path.isdir(fake) else []
+    return windows.cards(not_this) if os.name == "nt" else []
 
 
 def readable(path: Path) -> str:
     """Bilder › Fotos instead of /Users/anna/Pictures/Fotos."""
     drive = drive_of(path)
     if drive:
-        parts = [drive.name, *path.relative_to(drive).parts]
+        parts = [drive_name(drive), *path.relative_to(drive).parts]
     else:
         try:
             parts = list(path.relative_to(Path.home()).parts)
         except ValueError:
             return str(path)
         if parts:
-            parts[0] = FINDER_NAMES.get(parts[0], parts[0])
+            parts[0] = german_name(parts[0])
     return " › ".join(parts) or str(path)
 
 
@@ -318,11 +437,21 @@ def picture(name: str) -> QPixmap:
 
 
 def preview(path: Path, size: int = 200) -> QImage | None:
-    """A small version of a photo, turned the right way up. HEIC works on macOS."""
-    if sources.is_video(path.name):
-        return None
-    reader = QImageReader(str(path))
-    reader.setAutoTransform(True)
+    """A small version of a photo, turned the right way up. macOS can read HEIC,
+    Windows sometimes; it has pictures of videos, too."""
+    image = None
+    if sources.is_raw(path.name):
+        image = _raw_preview(path, size)
+    elif not sources.is_video(path.name):
+        image = _small(QImageReader(str(path)), size)
+    if image is None and os.name == "nt" and (found := windows.thumbnail(path, 2 * size)):
+        pixels, width, height = found
+        image = QImage(pixels, width, height, QImage.Format.Format_RGB32).copy()
+    return image
+
+
+def _small(reader: QImageReader, size: int, upright: bool = True) -> QImage | None:
+    reader.setAutoTransform(upright)
     full = reader.size()
     if not full.isValid():
         return None
@@ -332,20 +461,77 @@ def preview(path: Path, size: int = 200) -> QImage | None:
     return None if image.isNull() else image
 
 
+def _raw_preview(path: Path, size: int) -> QImage | None:
+    """Raw files contain a JPEG for the display of the camera."""
+    try:
+        jpeg, turned = _jpeg_in_raw(path)
+    except (OSError, struct.error):
+        return None
+    if not jpeg:
+        return None
+    data = QByteArray(jpeg)
+    buffer = QBuffer(data)
+    buffer.open(QBuffer.OpenModeFlag.ReadOnly)
+    image = _small(QImageReader(buffer), size, upright=False)
+    angle = {3: 180, 6: 90, 8: 270}.get(turned)
+    if image is None or angle is None:
+        return image
+    return image.transformed(QTransform().rotate(angle))
+
+
+def _jpeg_in_raw(path: Path) -> tuple[bytes, int]:
+    """(the biggest JPEG in a raw file, how the camera was held). Most raw formats
+    are TIFF files: a chain of tables, each with an address of the next one."""
+    with open(path, "rb") as f:
+        head = f.read(8)
+        order = {b"II*\0": "<", b"MM\0*": ">"}.get(head[:4])
+        if order is None:
+            return b"", 1
+        tables, seen = [struct.unpack(order + "I", head[4:])[0]], 0
+        start = length = 0
+        turned = 1
+        while tables and seen < 10:
+            f.seek(tables.pop(0))
+            count, = struct.unpack(order + "H", f.read(2))
+            entries = f.read(12 * count + 4)
+            values = {}
+            for i in range(count):
+                tag, kind, n, value = struct.unpack_from(order + "HHI4s", entries, 12 * i)
+                values[tag] = (n, struct.unpack(order + ("Hxx" if kind == 3 else "I"),
+                                                value)[0])
+            if not seen:
+                turned = values.get(0x0112, (1, 1))[1]          # Orientation
+            seen += 1
+            where, how_much = (values.get(tag, (1, 0))[1] for tag in (0x0201, 0x0202))
+            if length < how_much < 30_000_000:                  # a JPEG
+                start, length = where, how_much
+            if 0x014A in values:                                # more tables
+                n, value = values[0x014A]
+                if n == 1:
+                    tables.append(value)
+                elif n < 10:
+                    f.seek(value)
+                    tables += struct.unpack(f"{order}{n}I", f.read(4 * n))
+            tables += [x for x in struct.unpack_from(order + "I", entries, 12 * count) if x]
+        f.seek(start)
+        return f.read(length), turned
+
+
 def previews_from(source: sources.Source, items: list[sources.Item],
                   count: int, size: int = 200) -> list[QImage]:
     """Previews of the first photos in a folder or ZIP file. Photos on a phone
     would have to come over the cable first, so there are none for those."""
     found: list[QImage] = []
-    if source.is_phone:
+    if source.is_device:
         return found
     with tempfile.TemporaryDirectory(prefix="FolderBuddy-") as tmp:
         for i, item in enumerate(items[:4 * count]):
             if len(found) == count:
                 break
-            if sources.is_video(item.name) or item.size > 50_000_000:
-                continue
             path = item.ref
+            if sources.is_video(item.name) or item.size > 50_000_000 and not (
+                    isinstance(path, Path) and sources.is_raw(item.name)):
+                continue
             if not isinstance(path, Path):
                 folder = Path(tmp, str(i))
                 folder.mkdir()
@@ -358,6 +544,8 @@ def previews_from(source: sources.Source, items: list[sources.Item],
 
 def calm() -> bool:
     """Has "Bewegung reduzieren" been switched on in the system settings?"""
+    if os.name == "nt":
+        return windows.wants_calm()
     if sys.platform != "darwin":
         return False
     try:
@@ -473,10 +661,12 @@ def draw_check(painter: QPainter, center: QPointF, size: float, color: QColor) -
 
 
 class PrintButton(QAbstractButton):
-    """A blue print with a caption: one of the two choices on the first screen."""
+    """A blue print with a caption: one of the choices on the first screen."""
 
-    def __init__(self, image: str, title: str, text: str, action: Callable[[], None]):
+    def __init__(self, image: str, title: str, text: str, action: Callable[[], None],
+                 width: int = 392):
         super().__init__()
+        self.wanted_size = QSize(width, 362)
         self.image = picture(image)
         self.title, self.text_below, self.note = title, text, ""
         self.setText(title)
@@ -487,10 +677,10 @@ class PrintButton(QAbstractButton):
         self.clicked.connect(lambda: action())
 
     def sizeHint(self) -> QSize:
-        return QSize(392, 362)
+        return self.wanted_size
 
     def set_note(self, note: str) -> None:
-        """A yellow label on the print, e.g. when the iPhone is plugged in."""
+        """A yellow label on the print, e.g. when the phone is plugged in."""
         if note != self.note:
             self.note = note
             self.setAccessibleName(f"{self.title}. {note or self.text_below}")
@@ -679,14 +869,9 @@ class Bar(QWidget):
 
 
 class Steps(QWidget):
-    """What to do to connect the iPhone. The yellow number is what's next."""
+    """What to do to connect the phone. The yellow number is what's next."""
 
-    TEXTS = ["Kabel ins iPhone und in den Mac stecken",
-             "iPhone entsperren",
-             "Fragt das iPhone, ob du diesem Computer vertraust: "
-             "auf „Vertrauen“ tippen"]
-
-    def __init__(self):
+    def __init__(self, texts: list[str]):
         super().__init__()
         grid = QGridLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -694,7 +879,7 @@ class Steps(QWidget):
         grid.setVerticalSpacing(18)
         grid.setColumnStretch(1, 1)
         self.marks = []
-        for i, text in enumerate(self.TEXTS):
+        for i, text in enumerate(texts):
             mark = StepMark(i + 1)
             words = label("text", text)
             grid.addWidget(mark, i, 0, Qt.AlignmentFlag.AlignTop)
@@ -731,6 +916,47 @@ class StepMark(QWidget):
         font.setBold(True)
         p.setFont(font)
         p.drawText(circle, Qt.AlignmentFlag.AlignCenter, str(self.n))
+
+
+class AlbumChoice(QWidget):
+    """Which albums of an Android phone? A box for each, in two columns."""
+
+    def __init__(self, changed: Callable[[set[str]], None]):
+        super().__init__()
+        self.changed = changed
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 2, 0, 2)
+        self.grid.setHorizontalSpacing(22)
+        self.grid.setVerticalSpacing(9)
+        self.boxes: list[QCheckBox] = []
+
+    def show_albums(self, albums: list[tuple[str, bool]]) -> None:
+        if [box.property("album") for box in self.boxes] != [name for name, _ in albums]:
+            for box in self.boxes:
+                self.grid.removeWidget(box)
+                box.hide()
+                box.deleteLater()
+            self.boxes = [self._box(name) for name, _ in albums]
+            for i, box in enumerate(self.boxes):
+                self.grid.addWidget(box, i // 2, i % 2)
+        for box, (_, ticked) in zip(self.boxes, albums):
+            box.blockSignals(True)
+            box.setChecked(ticked)
+            box.blockSignals(False)
+        self.setVisible(bool(albums))
+
+    def _box(self, album: str) -> QCheckBox:
+        box = QCheckBox()
+        box.setProperty("album", album)
+        box.setAccessibleName(album)
+        box.ensurePolished()
+        text = box.fontMetrics().elidedText(album, Qt.TextElideMode.ElideRight, 170)
+        box.setText(text.replace("&", "&&"))
+        box.toggled.connect(lambda _: self.changed(self.ticked()))
+        return box
+
+    def ticked(self) -> set[str]:
+        return {box.property("album") for box in self.boxes if box.isChecked()}
 
 
 class DownloadRow(QAbstractButton):
@@ -822,12 +1048,26 @@ class Screen(QWidget):
 class StartScreen(Screen):
     def __init__(self, app: "Window"):
         super().__init__()
-        self.phone = PrintButton("start_phone.jpg", "Auf dem iPhone",
-                                 "Mit dem Kabel an den Mac anschließen",
-                                 app.show_phone)
-        self.mac = PrintButton("start_mac.jpg", "Schon auf dem Mac",
-                               "Zum Beispiel aus der iCloud geladen",
-                               app.show_downloads)
+        if devices.WINDOWS:
+            width = 262
+            self.phone = PrintButton("start_android.jpg", "Auf dem Handy",
+                                     "Mit dem Kabel anschließen",
+                                     lambda: app.show_device("phone"), width)
+            self.camera = PrintButton("start_camera.jpg", "Auf der Kamera",
+                                      "Speicherkarte oder Kabel",
+                                      lambda: app.show_device("camera"), width)
+            self.computer = PrintButton("start_pc.jpg", "Schon auf dem PC",
+                                        "Zum Beispiel ein Download",
+                                        app.show_downloads, width)
+            prints = [self.phone, self.camera, self.computer]
+        else:
+            self.phone = PrintButton("start_phone.jpg", "Auf dem iPhone",
+                                     "Mit dem Kabel an den Mac anschließen",
+                                     lambda: app.show_device("phone"))
+            self.computer = PrintButton("start_mac.jpg", "Schon auf dem Mac",
+                                        "Zum Beispiel aus der iCloud geladen",
+                                        app.show_downloads)
+            prints = [self.phone, self.computer]
         self.where = label("small")
         self.where.setWordWrap(False)
 
@@ -839,13 +1079,13 @@ class StartScreen(Screen):
         layout.addWidget(title)
         layout.addSpacing(24)
         row = QHBoxLayout()
-        row.setSpacing(14)
-        row.addWidget(self.phone)
-        row.addWidget(self.mac)
+        row.setSpacing(14 if len(prints) == 2 else 5)
+        for choice in prints:
+            row.addWidget(choice)
         layout.addLayout(row)
         layout.addStretch(1)
         # Right next to the folder: whoever picked the wrong one has to find the
-        # way back without knowing where a Mac hides the settings.
+        # way back without knowing where the settings are.
         self.change = button("link", "Ändern", app.change_destination)
         bottom = QHBoxLayout()
         bottom.setContentsMargins(8, 0, 0, 0)
@@ -856,16 +1096,19 @@ class StartScreen(Screen):
         bottom.addWidget(button("quiet", "Einstellungen", app.show_settings))
         layout.addLayout(bottom)
 
-    def show_destination(self, dest: Path) -> None:
-        drive = drive_of(dest)
-        text = (f"Die Festplatte „{drive.name}“ ist gerade nicht angeschlossen."
-                if drive and not is_connected(drive) else
-                f"Deine Fotos kommen nach: {readable(dest)}")
+    def show_destination(self, text: str) -> None:
         self.where.ensurePolished()
         text = self.where.fontMetrics().elidedText(
             text, Qt.TextElideMode.ElideMiddle, 560)
         if text != self.where.accessibleName():
             set_text(self.where, text)
+
+
+def about_destination(dest: Path) -> str:
+    drive = drive_of(dest)
+    if drive and not is_connected(drive):
+        return f"Die Festplatte „{drive_name(drive)}“ ist gerade nicht angeschlossen."
+    return f"Deine Fotos kommen nach: {readable(dest)}"
 
 
 class SideBySide(Screen):
@@ -903,10 +1146,26 @@ class SideBySide(Screen):
         grid.setRowStretch(1, 1)
 
 
-class PhoneScreen(SideBySide):
+class DeviceScreen(SideBySide):
+    """How to connect the phone or camera, and then how far reading it is."""
+
+    PICTURES = ("plug_in.jpg", "plugged_in.jpg")
+    STEPS = ["Kabel ins iPhone und in den Mac stecken",
+             "iPhone entsperren",
+             "Fragt das iPhone, ob du diesem Computer vertraust: "
+             "auf „Vertrauen“ tippen"]
+    CONNECT, FOUND, UNLOCK = ("Schließ dein iPhone an", "iPhone gefunden",
+                              "Entsperr jetzt dein iPhone")
+    READING = "Das iPhone wird gelesen"
+    HINT = "Fragt der Mac, ob sich das Zubehör verbinden darf, klick auf „Erlauben“."
+    TROUBLE = ("Tut sich nichts? Zieh das Kabel ab und steck es noch einmal ein, "
+               "während das iPhone entsperrt ist.")
+    CABLE = ("\nManche Kabel können nur laden. Nimm am besten das, das beim iPhone "
+             "dabei war.")
+
     def __init__(self, app: "Window"):
         super().__init__(app)
-        self.steps = Steps()
+        self.steps = Steps(self.STEPS)
         self.reading = label("text", "Bei vielen Fotos dauert das ein paar Minuten.")
         self.bar = Bar()
         self.hint = label("small")
@@ -920,36 +1179,66 @@ class PhoneScreen(SideBySide):
         self.next = None
         self.patience = QTimer(self, interval=35_000, singleShot=True)
         self.patience.timeout.connect(self._explain)
-        self.locked = False
+        self.state = devices.NONE
 
-    def update_from(self, phone: iphone.IPhone) -> None:
-        reading = phone.state in (iphone.READING, iphone.READY)
-        found = phone.state != iphone.NONE
-        self.locked = phone.state == iphone.LOCKED
-        self.print.show_picture("plugged_in.jpg" if found else "plug_in.jpg")
+    def update_from(self, device: devices.Device) -> None:
+        self.state = device.state
+        reading = device.state in (devices.READING, devices.READY)
+        found = device.state != devices.NONE
+        self.print.show_picture(self.PICTURES[found])
         self.steps.setVisible(not reading)
         self.reading.setVisible(reading)
         self.bar.setVisible(reading)
+        if reading and not devices.WINDOWS:
+            self.patience.stop()    # a Mac may keep quiet about it for minutes
+        else:
+            self.patience.start()   # from the beginning, now that something happens
         if reading:
-            set_text(self.title, "Das iPhone wird gelesen")
+            set_text(self.title, self.READING)
             set_text(self.hint, "")
-            self.bar.set_value(phone.percent / 100 if 0 < phone.percent < 100 else None)
-            self.patience.stop()
+            self.bar.set_value(device.percent / 100 if 0 < device.percent < 100 else None)
             return
         self.bar.set_value(0.0)
-        set_text(self.title, "Entsperr jetzt dein iPhone" if self.locked
-                 else "iPhone gefunden" if found else "Schließ dein iPhone an")
+        set_text(self.title, self.UNLOCK if self.state == devices.LOCKED
+                 else self.FOUND if found else self.CONNECT)
         self.steps.set_current(1 if found else 0)
-        set_text(self.hint, "Fragt der Mac, ob sich das Zubehör verbinden darf, "
-                            "klick auf „Erlauben“.")
-        self.patience.start()
+        set_text(self.hint, self.HINT)
 
     def _explain(self) -> None:
-        set_text(self.hint, "Tut sich nichts? Zieh das Kabel ab und steck es noch "
-                            "einmal ein, während das iPhone entsperrt ist."
-                 + ("" if self.locked else
-                    "\nManche Kabel können nur laden. Nimm am besten das, das "
-                    "beim iPhone dabei war."))
+        set_text(self.hint, self.TROUBLE
+                 + (self.CABLE if self.state in (devices.NONE, devices.CONNECTED) else ""))
+
+
+class AndroidScreen(DeviceScreen):
+    PICTURES = ("plug_in_android.jpg", "plugged_in_android.jpg")
+    STEPS = ["Kabel ins Handy und in den PC stecken",
+             "Handy entsperren",
+             "Von oben nach unten wischen, auf die Meldung zu USB tippen und "
+             "„Dateiübertragung“ auswählen"]
+    CONNECT, FOUND, UNLOCK = ("Schließ dein Handy an", "Handy gefunden",
+                              "Gib jetzt dein Handy frei")
+    READING = "Das Handy wird gelesen"
+    HINT = ("Fragt das Handy, ob der PC auf die Daten zugreifen darf, tipp auf "
+            "„Zulassen“.")
+    TROUBLE = ("Tut sich nichts? Zieh das Kabel ab und steck es noch einmal ein, "
+               "während das Handy entsperrt ist.")
+    CABLE = ("\nManche Kabel können nur laden. Nimm am besten das, das beim Handy "
+             "dabei war.")
+
+
+class CameraScreen(DeviceScreen):
+    PICTURES = ("camera.jpg", "camera.jpg")
+    STEPS = ["Speicherkarte in den PC stecken. Oder die Kamera mit dem Kabel "
+             "anschließen und einschalten",
+             "Fragt die Kamera nach der USB-Verbindung: „Massenspeicher“ (MSC) oder "
+             "„MTP“ auswählen"]
+    CONNECT, FOUND, UNLOCK = ("Karte oder Kamera anschließen", "Kamera gefunden",
+                              "Kamera gefunden")
+    READING = "Die Kamera wird gelesen"
+    HINT = "Auf der Karte wird nichts gelöscht und nichts verändert."
+    TROUBLE = ("Tut sich nichts? Schalte die Kamera aus und wieder ein. Am "
+               "einfachsten geht es mit der Speicherkarte direkt im PC.")
+    CABLE = ""
 
 
 class MessageScreen(SideBySide):
@@ -958,9 +1247,11 @@ class MessageScreen(SideBySide):
     def __init__(self, app: "Window"):
         super().__init__(app)
         self.text = label("text")
+        self.albums = AlbumChoice(app.choose_albums)
         self.bar = Bar()
         self.small = label("small")
         self.body.addWidget(self.text)
+        self.body.addWidget(self.albums)
         self.body.addWidget(self.bar)
         self.body.addWidget(self.small)
         self._actions: list[Callable[[], None]] = [lambda: None, lambda: None]
@@ -970,12 +1261,14 @@ class MessageScreen(SideBySide):
 
     def say(self, title: str, text: str = "", *, small: str = "",
             image: str = "leaf.jpg", photos: list[QPixmap] | None = None,
+            albums: list[tuple[str, bool]] = [],
             busy: bool = False, back: bool = True,
             next: tuple[str, Callable[[], None]] | None = None,
             other: tuple[str, Callable[[], None]] | None = None) -> None:
         set_text(self.title, title)
         set_text(self.text, text)
         set_text(self.small, small)
+        self.albums.show_albums(albums)
         self.bar.setVisible(busy)
         self.bar.set_value(None if busy else 0.0)
         self.back.setVisible(back)
@@ -1058,22 +1351,41 @@ def pick_destination(window: QWidget, now: Path) -> Path | None:
     it's one that would cause trouble."""
     folder = QFileDialog.getExistingDirectory(
         window, "Wohin mit den Fotos?",
-        str(next(p for p in (now, *now.parents) if p.is_dir())))
+        str(next((p for p in (now, *now.parents) if p.is_dir()), Path.home())))
     if not folder:
         return None
-    chosen, downloads = Path(folder), Path.home() / "Downloads"
-    drive = drive_of(chosen)
+    if os.name != "nt":
+        return _good_destination(window, Path(folder))
+    # This drive is meant, even if another one had its letter until now.
+    before = windows.noted(Path(folder))
+    windows.remember(Path(folder))
+    chosen = _good_destination(window, Path(folder))
+    if chosen is None:
+        windows.expect(Path(folder), before)
+    return chosen
+
+
+def _good_destination(window: QWidget, chosen: Path) -> Path | None:
+    downloads, drive = personal_folder("Downloads"), drive_of(chosen)
     if drive is not None and is_read_only(drive):
         QMessageBox.warning(
             window, "FolderBuddy",
-            f"Auf „{drive.name}“ kann der Mac nichts speichern. Meistens liegt das "
-            "am Windows-Format NTFS: Das kann ein Mac nur lesen.")
+            f"Auf „{drive_name(drive)}“ lässt sich nichts speichern. Vielleicht ist "
+            "ein Schreibschutz eingeschaltet, zum Beispiel mit dem kleinen Schieber "
+            "an der Speicherkarte." if devices.WINDOWS else
+            f"Auf „{drive_name(drive)}“ kann der Mac nichts speichern. Meistens liegt "
+            "das am Windows-Format NTFS: Das kann ein Mac nur lesen.")
+    elif drive is not None and drive in camera_cards(None):
+        QMessageBox.warning(
+            window, "FolderBuddy",
+            "Das ist die Speicherkarte einer Kamera. Nimm einen Ordner auf dem "
+            f"{computer()} oder auf einer externen Festplatte.")
     elif (sources.is_too_much(chosen) or chosen == downloads
             or downloads in chosen.parents):
         # Everything in there would count as "already on the Mac".
         QMessageBox.warning(window, "FolderBuddy",
                             "Nimm einen Ordner, der nur für die Fotos da ist.")
-    elif not os.access(chosen, os.W_OK):
+    elif not may_write(chosen):
         QMessageBox.warning(window, "FolderBuddy",
                             "In diesem Ordner darf FolderBuddy nichts speichern.")
     else:
@@ -1094,7 +1406,8 @@ class SettingsScreen(Screen):
         self.dest.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.place = label("small")
         self.suffix = QLineEdit(maxLength=30)
-        self.suffix.setPlaceholderText("leer lassen oder zum Beispiel Mama")
+        self.suffix.setPlaceholderText(
+            "leer lassen oder zum Beispiel " + ("ein Name" if devices.WINDOWS else "Mama"))
         self.months = QComboBox()
         for key, text in self.STYLES:
             self.months.addItem(text, key)
@@ -1120,8 +1433,9 @@ class SettingsScreen(Screen):
         row.addWidget(self.example, 1)
         form.addLayout(row, 3, 1, 1, 2)
         form.addWidget(self.move_files, 4, 1, 1, 2)
-        form.addWidget(label("small", "Vom iPhone wird immer nur kopiert, dort bleibt "
-                                      "alles, wie es ist."), 5, 1, 1, 2)
+        form.addWidget(label("small", (
+            "Von Handy und Kamera" if devices.WINDOWS else "Vom iPhone")
+            + " wird immer nur kopiert, dort bleibt alles, wie es ist."), 5, 1, 1, 2)
         form.setColumnMinimumWidth(0, 210)
 
         layout = QVBoxLayout(self)
@@ -1167,10 +1481,10 @@ class SettingsScreen(Screen):
         now = datetime.now()
         drive = drive_of(Path(self.dest.text()))
         set_text(self.place,
-                 f"Das ist auf der Festplatte „{drive.name}“. Sie muss angeschlossen "
-                 "sein, wenn du Fotos überträgst." if drive else
-                 "Das ist auf diesem Mac. Für eine externe Festplatte schließ sie an "
-                 "und klick auf „Ändern“.")
+                 f"Das ist auf der Festplatte „{drive_name(drive)}“. Sie muss "
+                 "angeschlossen sein, wenn du Fotos überträgst." if drive else
+                 f"Das ist auf diesem {computer()}. Für eine externe Festplatte schließ "
+                 "sie an und klick auf „Ändern“.")
         folder = (Path(self.dest.text())
                   / fb.year_folder_name(now.year, self._clean_suffix())
                   / fb.month_folder_name(now.month, self.months.currentData() or "german"))
@@ -1184,9 +1498,14 @@ class SettingsScreen(Screen):
         chosen = pick_destination(self, Path(self.dest.text()))
         if chosen is not None:
             self.dest.setText(str(chosen))
+            style = style_in(chosen)        # go on like the folders in there
+            if style:
+                self.suffix.setText(style["year_suffix"])
+                self.months.setCurrentIndex(self.months.findData(style["month_style"]))
 
     def _save(self) -> None:
         self.app.settings = {
+            **self.app.settings,
             "dest": self.dest.text(),
             "year_suffix": self._clean_suffix(),
             "month_style": self.months.currentData(),
@@ -1200,21 +1519,44 @@ class SettingsScreen(Screen):
 # The window
 # ---------------------------------------------------------------------------
 
+@dataclass
+class Drives:
+    """What look_at_drives() has found out."""
+    dest: Path                  # the photo folder it was about
+    moved: Path | None          # the same on the letter its drive has now
+    connected: bool
+    about_destination: str
+    cards: list[Path]
+
+
+@dataclass
+class Offer:
+    """What "14 neue Fotos" on the screen is about."""
+    source: sources.Source
+    check: sources.Check        # all albums that have been read
+    files: list | None          # the list of the phone at that time
+
+
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
         self.settings = load_settings()
         self.background = Background()
-        self.phone = iphone.IPhone(
-            lambda: self.background.call(self.phone_changed))
+        self.phone = devices.Device(
+            lambda: self.background.call(lambda: self.device_changed(self.phone)))
+        self.camera = devices.Device(
+            lambda: self.background.call(lambda: self.device_changed(self.camera)),
+            "camera")
+        self.cards: list[Path] = []     # memory cards that are plugged in
         self.job = 0                # results of older jobs are ignored
         self.transferring = False
         self.stop_requested = False
         self.last_step: Callable[[], None] = self.show_start    # for "try again"
         self.came_from_downloads = False
-        self.offered: tuple[list, bool] | None = None   # see phone_changed()
+        self.offered: Offer | None = None       # what "14 neue Fotos" is about
         self.preview_running = False
         self.waiting_for: Path | None = None    # a drive that isn't plugged in
+        self.looking = False            # for drives, in the background
         self.idle = threading.Event()   # no transfer is touching any files
         self.idle.set()
         self.activity = None
@@ -1224,13 +1566,15 @@ class Window(QMainWindow):
         self.screens = QStackedWidget()
         self.setCentralWidget(self.screens)
         self.start = StartScreen(self)
-        self.phone_screen = PhoneScreen(self)
+        self.device_screens = {
+            "phone": (AndroidScreen if devices.WINDOWS else DeviceScreen)(self),
+            "camera": CameraScreen(self)}
         self.downloads = DownloadsScreen(self)
         self.message = MessageScreen(self)
         self.transfer = TransferScreen(self)
         self.settings_screen = SettingsScreen(self)
-        for screen in (self.start, self.phone_screen, self.downloads, self.message,
-                       self.transfer, self.settings_screen):
+        for screen in (self.start, *self.device_screens.values(), self.downloads,
+                       self.message, self.transfer, self.settings_screen):
             self.screens.addWidget(screen)
         self.setFixedSize(880, 580)
 
@@ -1249,13 +1593,16 @@ class Window(QMainWindow):
             self.menuBar().addMenu("Ablage").addAction(action)
 
         self.drives = QTimer(self, interval=1500)
-        self.drives.timeout.connect(self.look_for_drive)
+        self.drives.timeout.connect(self.look_at_drives)
         self.drives.start()
         if is_set_up():
             self.show_start()
         else:
             self.show_settings()
         self.phone.start()
+        if devices.WINDOWS:
+            self.camera.start()
+            self.look_at_drives()
 
     # ------------------------------------------------------------ navigation
 
@@ -1298,9 +1645,17 @@ class Window(QMainWindow):
     def show_start(self) -> None:
         self.job += 1
         self.came_from_downloads = False
-        self.start.show_destination(Path(self.settings["dest"]))
-        self.phone_changed(refresh=False)
+        self.start.show_destination(about_destination(Path(self.settings["dest"])))
+        self.show_what_is_plugged_in()
         self.go(self.start)
+
+    def show_what_is_plugged_in(self) -> None:
+        self.start.phone.set_note(
+            "" if self.phone.state == devices.NONE else "Ist angeschlossen")
+        if devices.WINDOWS:
+            self.start.camera.set_note(
+                "Karte gefunden" if self.cards else
+                "" if self.camera.state == devices.NONE else "Ist angeschlossen")
 
     def show_settings(self) -> None:
         if not self.transferring:
@@ -1310,7 +1665,7 @@ class Window(QMainWindow):
     def change_destination(self) -> None:
         chosen = pick_destination(self, Path(self.settings["dest"]))
         if chosen is not None:
-            self.settings["dest"] = str(chosen)
+            self.settings |= {"dest": str(chosen), **style_in(chosen)}
             save_settings(self.settings)
             self.show_start()
 
@@ -1337,25 +1692,55 @@ class Window(QMainWindow):
 
     def place(self) -> str:
         drive = drive_of(Path(self.settings["dest"]))
-        return f"auf „{drive.name}“" if drive else "auf dem Mac"
+        return f"auf „{drive_name(drive)}“" if drive else f"auf dem {computer()}"
 
-    def look_for_drive(self) -> None:
-        """Plugging in the drive is enough, nobody has to press anything."""
-        if self.waiting_for is not None and is_connected(self.waiting_for):
+    def look_at_drives(self) -> None:
+        """Plugging in a drive or memory card is enough, nobody has to press
+        anything. Asking for them can take a moment, so not in this thread."""
+        if self.looking or self.transferring:
+            return
+        self.looking = True
+        dest = Path(self.settings["dest"])
+
+        def work() -> Drives:
+            # The drive may have another letter today than last time.
+            moved = windows.find_again(dest) if os.name == "nt" else None
+            drive = drive_of(moved or dest)
+            return Drives(dest, moved, drive is None or is_connected(drive),
+                          about_destination(moved or dest),
+                          camera_cards(drive) if devices.WINDOWS else [])
+        self.background.start(work, self.drives_seen, self.drives_seen)
+
+    def drives_seen(self, found: "Drives | Exception") -> None:
+        self.looking = False
+        if isinstance(found, Exception) or found.dest != Path(self.settings["dest"]):
+            return
+        if found.moved is not None:
+            log.info("%s ist jetzt %s", found.dest, found.moved)
+            used = was_in_use(found.dest)
+            self.settings["dest"] = str(found.moved)
+            save_settings(self.settings)
+            if used:
+                set_in_use(found.moved)
+        if found.cards != self.cards:
+            self.cards = found.cards
+            self.cards_changed()
+        if self.waiting_for is not None and found.connected:
             self.waiting_for = None
             self.last_step()
         elif self.screens.currentWidget() is self.start:
-            self.start.show_destination(Path(self.settings["dest"]))
+            self.start.show_destination(found.about_destination)
 
     def eject(self) -> None:
         drive = drive_of(Path(self.settings["dest"]))
+        name = drive_name(drive)
         self.last_step = self.eject
         self.busy("Die Festplatte wird ausgeworfen")
-        self.run(lambda: eject(drive), lambda _: self.ejected(drive))
+        self.run(lambda: eject(drive), lambda _: self.ejected(name))
 
-    def ejected(self, drive: Path) -> None:
+    def ejected(self, name: str) -> None:
         self.message.say("Festplatte jetzt abziehen",
-                         f"Deine Fotos sind sicher auf „{drive.name}“.", back=False,
+                         f"Deine Fotos sind sicher auf „{name}“.", back=False,
                          next=("FolderBuddy beenden", self.close),
                          other=("Weitere Fotos übertragen", self.show_start))
         self.go(self.message)
@@ -1364,7 +1749,8 @@ class Window(QMainWindow):
         """Can photos be put there right now?"""
         dest = Path(self.settings["dest"]).expanduser()
         drive = drive_of(dest)
-        if drive is not None and not is_connected(drive):
+        if (drive is not None and not is_connected(drive)
+                or not os.path.isdir(dest.anchor)):         # a network drive
             raise sources.DestinationGone
         if drive is not None and is_read_only(drive):
             raise sources.DestinationReadOnly
@@ -1401,14 +1787,16 @@ class Window(QMainWindow):
         if isinstance(error, fb.Cancelled):
             self.show_start()
         elif isinstance(error, sources.NotEnoughSpace):
-            place = f"Auf der Festplatte „{drive.name}“" if drive else "Auf dem Mac"
+            place = (f"Auf der Festplatte „{drive_name(drive)}“" if drive
+                     else f"Auf dem {computer()}")
             self.message.say(
                 f"{place} ist zu wenig Platz",
                 f"Gebraucht werden {gigabytes(error.needed)}, frei sind noch "
                 f"{gigabytes(error.free)}. Es wurde noch nichts übertragen.",
                 next=again, image="leaf.jpg")
         elif isinstance(error, sources.DestinationGone):
-            name = f"Die Festplatte „{drive.name}“ fehlt" if drive else "Der Ordner fehlt"
+            name = (f"Die Festplatte „{drive_name(drive)}“ fehlt" if drive
+                    else "Der Ordner fehlt")
             self.message.say(
                 name, "Deine Fotos werden darauf gesammelt. Schließ sie an, dann geht "
                       "es von allein weiter." if drive else
@@ -1418,13 +1806,16 @@ class Window(QMainWindow):
             return
         elif isinstance(error, sources.DestinationReadOnly):
             self.message.say(
-                f"Auf „{drive.name}“ lässt sich nichts speichern",
+                f"Auf „{drive_name(drive)}“ lässt sich nichts speichern",
                 "Zieh die Festplatte ab und schließ sie noch einmal an.\n"
-                "Hilft das nicht, ist sie wahrscheinlich für Windows eingerichtet "
-                "(NTFS). Dann kann der Mac sie nur lesen.", next=again)
+                + ("Hilft das nicht, ist ein Schreibschutz eingeschaltet."
+                   if devices.WINDOWS else
+                   "Hilft das nicht, ist sie wahrscheinlich für Windows eingerichtet "
+                   "(NTFS). Dann kann der Mac sie nur lesen."), next=again)
         elif isinstance(error, StillInUse):
             self.message.say(
-                f"„{drive.name}“ wird noch benutzt" if drive else "Das geht noch nicht",
+                f"„{drive_name(drive)}“ wird noch benutzt" if drive
+                else "Das geht noch nicht",
                 "Schließ die Fotos und Fenster, die du von der Festplatte geöffnet "
                 "hast, und versuch es dann noch einmal.",
                 back=False, next=again, other=("Zurück zum Anfang", self.show_start))
@@ -1441,6 +1832,12 @@ class Window(QMainWindow):
         elif isinstance(error, sources.BadSource):
             self.message.say("Das hat nicht geklappt", str(error),
                              next=("Anderen Ordner auswählen", self.pick_folder))
+        elif isinstance(error, PermissionError) and devices.WINDOWS:
+            self.message.say(
+                "Windows lässt FolderBuddy nicht in diesen Ordner",
+                "Nimm einen anderen Ordner, oder versuch es noch einmal.",
+                small=str(error), next=again,
+                other=("Einstellungen", self.show_settings))
         elif isinstance(error, PermissionError):
             self.message.say(
                 "FolderBuddy darf den Ordner nicht öffnen",
@@ -1455,52 +1852,88 @@ class Window(QMainWindow):
                 small=f"{type(error).__name__}: {error}", next=again)
         self.go(self.message)
 
-    # ---------------------------------------------------------------- iPhone
+    # ----------------------------------------------------- phone and camera
 
-    def phone_changed(self, refresh: bool = True) -> None:
-        phone = self.phone
-        self.start.phone.set_note(
-            "" if phone.state == iphone.NONE else "Ist angeschlossen")
-        screen = self.screens.currentWidget()
+    def device_changed(self, device: devices.Device) -> None:
+        self.show_what_is_plugged_in()
+        screen, offered = self.screens.currentWidget(), self.offered
         if screen is self.transfer:
             self.update_transfer_hint()
-        elif not refresh:
-            return
-        elif screen is self.phone_screen:
-            self.phone_screen.update_from(phone)
-            if phone.state == iphone.READY:
-                self.compare(sources.PhoneSource(phone))
-        elif self.offered is not None:
+        elif screen is self.device_screens[device.kind]:
+            screen.update_from(device)
+            if device.state == devices.READY:
+                self.compare(sources.DeviceSource(device))
+        elif offered is not None and getattr(offered.source, "device", None) is device:
             # "14 neue Fotos" is on the screen. Has something changed since?
-            files, has_new = self.offered
-            if phone.state == iphone.READY and phone.files is not files:
-                self.compare(sources.PhoneSource(phone))    # a photo more
-            elif phone.state == iphone.NONE and has_new:
-                self.show_phone()                           # cable pulled
+            if device.state == devices.READY and device.files is not offered.files:
+                self.compare(sources.DeviceSource(device))      # a photo more
+            elif device.state == devices.NONE and offered.check.new:
+                self.show_device(device.kind)                   # cable pulled
 
-    def show_phone(self) -> None:
+    def cards_changed(self) -> None:
+        self.show_what_is_plugged_in()
+        source = self.offered.source if self.offered else None
+        if self.screens.currentWidget() is self.device_screens["camera"]:
+            if self.cards:
+                self.show_device("camera")
+        elif (isinstance(source, sources.CardSource) and self.offered.check.new
+                and source.is_gone()):
+            self.show_device("camera")
+
+    def show_device(self, kind: str) -> None:
         self.job += 1
-        self.last_step = self.show_phone
+        self.last_step = lambda: self.show_device(kind)
         try:
             self.check_destination()    # now, not after minutes of reading the phone
         except Exception as e:
             self.failed(e)
             return
-        if not iphone.available():
-            self.message.say("Das geht nur auf einem Mac",
-                             "Kopier die Fotos hier zuerst in einen Ordner.",
+        # During a transfer nobody has looked whether they are still there.
+        cards = self.cards = [card for card in self.cards if os.path.isdir(card)]
+        if kind == "camera" and cards:
+            self.compare(lambda cancelled: sources.CardSource.from_cards(cards, cancelled))
+            return
+        if not devices.available(kind):
+            self.message.say("Das geht hier nicht",
+                             "Kopier die Fotos zuerst in einen Ordner.",
                              next=("Ordner auswählen", self.pick_folder))
             self.go(self.message)
             return
-        self.go(self.phone_screen)
-        self.phone.open()
-        self.phone_changed()
+        device = self.camera if kind == "camera" else self.phone
+        self.go(self.device_screens[kind])
+        device.open([name for name, ticked in load_choices().get("albums", {}).items()
+                     if ticked] or None)
+        self.device_changed(device)
+
+    def albums_of(self, source: sources.Source) -> list[tuple[str, bool]]:
+        """The albums on this phone, and whether they are ticked."""
+        if not source.is_device or len(source.device.albums) < 2:
+            return []
+        choice = load_choices().get("albums", {})
+        return [(name, was_read and choice.get(name, True))
+                for name, was_read in source.device.albums]
+
+    def choose_albums(self, ticked: set[str]) -> None:
+        """Somebody has ticked a box, or the opposite."""
+        offered = self.offered
+        if offered is None or self.transferring:
+            return
+        device = offered.source.device
+        save_choices(albums=load_choices().get("albums", {})
+                     | {name: name in ticked for name, _ in device.albums})
+        read = {name for name, was_read in device.albums if was_read}
+        if ticked <= read:
+            self.show_found(offered.source, offered.check)
+        else:
+            self.go(self.device_screens[device.kind])
+            device.open(sorted(read | ticked))
+            self.device_changed(device)
 
     # ---------------------------------------------------------- folder, ZIP
 
     def show_downloads(self) -> None:
         self.last_step = self.show_downloads
-        folder = Path.home() / "Downloads"
+        folder = personal_folder("Downloads")
         cancelled = self.is_current()
 
         def work() -> tuple[list[sources.Download], bool]:
@@ -1531,6 +1964,7 @@ class Window(QMainWindow):
         if not downloads:
             self.message.say(
                 "In „Downloads“ sind keine Fotos",
+                "Liegen sie woanders, dann such den Ordner aus." if devices.WINDOWS else
                 "Lade deine Fotos zuerst aus der iCloud herunter. Liegen sie "
                 "woanders, dann such den Ordner aus.",
                 next=("Ordner auswählen", self.pick_folder),
@@ -1573,16 +2007,21 @@ class Window(QMainWindow):
         self.compared(download.source, download.check)
 
     def pick_folder(self) -> None:
+        last = load_choices().get("folder", "")
         folder = QFileDialog.getExistingDirectory(
-            self, "Ordner mit Fotos auswählen", str(Path.home() / "Downloads"))
+            self, "Ordner mit Fotos auswählen",
+            last if last and os.path.isdir(last) else str(personal_folder("Downloads")))
         if folder:
+            save_choices(folder=folder)
             self.use_paths([Path(folder)])
 
     def use_paths(self, paths: list[Path]) -> None:
         """A folder, a ZIP file, or single photos dropped into the window."""
         self.came_from_downloads = self.screens.currentWidget() is self.downloads
         self.last_step = lambda: self.use_paths(paths)
-        keep = self.settings["copy"]
+        # On the card of a camera everything stays where it is.
+        keep = self.settings["copy"] or any(
+            path == card or card in path.parents for path in paths for card in self.cards)
         if len(paths) == 1 and paths[0].suffix.lower() == ".zip":
             self.compare(lambda _cancelled: sources.ZipSource(paths[0]))
         elif len(paths) == 1 and paths[0].is_dir():
@@ -1623,13 +2062,28 @@ class Window(QMainWindow):
             finally:
                 importer.close()
 
-        if self.screens.currentWidget() is not self.phone_screen:
+        if (self.screens.currentWidget() not in self.device_screens.values()
+                or not isinstance(source, sources.DeviceSource)):
             self.busy("Neue Fotos werden gesucht")
         self.run(work, lambda result: self.compared(*result))
 
     def compared(self, source: sources.Source, check: sources.Check) -> None:
-        say = self.message.say
-        image = "plugged_in.jpg" if source.is_phone else "leaf.jpg"
+        if isinstance(source, sources.CardSource) and source.is_gone():
+            self.show_device("camera")      # taken out in the meantime
+            return
+        self.show_found(source, check)
+        self.go(self.message)
+        self.offered = Offer(source, check,
+                             source.device.files if source.is_device else None)
+        if check.new and not source.is_device:
+            self.show_what_is_in(source, check)
+
+    def show_found(self, source: sources.Source, check: sources.Check) -> None:
+        say, kind = self.message.say, source.kind
+        image = self.device_screens[kind].PICTURES[1] if kind else "leaf.jpg"
+        albums = self.albums_of(source)
+        if albums:
+            check = check.only({name for name, ticked in albums if ticked})
         if check.new:
             known = ""
             if check.known:
@@ -1637,47 +2091,56 @@ class Window(QMainWindow):
                          if check.known == 1 else
                          f"{number(check.known)} hast du schon {self.place()}, "
                          "die werden übersprungen.")
-            stays = ("Auf dem iPhone bleibt alles, wie es ist." if source.is_phone
+            stays = (f"{capital(words(kind).on)} bleibt alles, wie es ist." if kind
                      else "" if getattr(source, "keep_originals", True)
                      else "Danach sind sie nicht mehr im alten Ordner.")
             say(amount(check.photos, check.videos, new=True),
                 "\n".join(filter(None, (known, stays)))
                 or "Du brauchst nur noch auf den gelben Knopf zu drücken.",
-                small=self.phone_note(source), image=image,
+                small=self.left_behind(source), image=image, albums=albums,
                 next=("Jetzt übertragen", lambda: self.begin(source, check)))
+        elif albums and not any(ticked for _, ticked in albums):
+            say("Nichts ausgewählt", "Kreuz an, was du übertragen möchtest.",
+                image=image, albums=albums)
         elif check.known:
             say(f"Alles schon {self.place()}", "Hier sind keine neuen Fotos dabei.",
-                small=self.phone_note(source), image=image, **self.last_buttons([]))
-        elif source.is_phone:
-            say("Das iPhone zeigt keine Fotos",
-                "Entsperr es, zieh das Kabel ab und steck es noch einmal ein.",
-                small=self.phone_note(source), image=image,
-                next=("Noch einmal versuchen", self.show_phone))
+                small=self.left_behind(source), image=image, albums=albums,
+                **self.last_buttons([]))
+        elif kind:
+            say(f"{capital(words(kind).the)} zeigt keine Fotos",
+                "Entsperr es, zieh das Kabel ab und steck es noch einmal ein."
+                if kind == "phone" else "Steckt die richtige Speicherkarte drin?",
+                small=self.left_behind(source), image=image, albums=albums,
+                next=("Noch einmal versuchen", lambda: self.show_device(kind)))
         else:
             say("Hier sind keine Fotos",
                 "In diesem Ordner liegen keine Fotos oder Videos.",
                 next=("Anderen Ordner auswählen", self.pick_folder))
-        self.go(self.message)
-        if source.is_phone:
-            self.offered = (source.phone.files, bool(check.new))
-        elif check.new:
-            self.show_what_is_in(source, check)
 
-    @staticmethod
-    def phone_note(source: sources.Source) -> str:
-        """What is on the iPhone only. Nobody should find that out after
-        having deleted the photos there."""
-        if not source.is_phone:
+    def left_behind(self, source: sources.Source, finished: bool = False) -> str:
+        """What is on the phone only. Nobody should find that out after having
+        deleted the photos there."""
+        if not source.kind:
             return ""
+        on = words(source.kind).on
         notes = []
-        if source.phone.icloud_photos:
-            notes.append("Auf diesem iPhone ist iCloud-Fotos eingeschaltet. Fotos, die "
-                         "nur in der iCloud liegen, kommen nicht durch das Kabel.")
+        if source.is_device and source.device.icloud_photos:
+            notes.append(f"Auf diesem {on.split()[-1]} ist iCloud-Fotos eingeschaltet. "
+                         "Fotos, die nur in der iCloud liegen, kommen nicht durch das "
+                         "Kabel.")
+        albums = self.albums_of(source)
+        skipped = [name for name, ticked in albums if not ticked]
+        if finished and skipped:
+            notes.append(f"Nicht dabei: {', '.join(skipped[:3])}"
+                         + (" …" if len(skipped) > 3 else ""))
+        if ("WhatsApp", True) in albums:
+            notes.append("Bilder, die du selbst mit WhatsApp verschickt hast, sind "
+                         "nicht dabei.")
         if names := source.unknown():
             notes.append(
                 ("Eine Datei bleibt" if len(names) == 1 else
                  f"{number(len(names))} Dateien bleiben")
-                + " nur auf dem iPhone, weil FolderBuddy sie nicht kennt: "
+                + f" nur {on}, weil FolderBuddy sie nicht kennt: "
                 + ", ".join(names[:3]) + (" …" if len(names) > 3 else ""))
         return "\n".join(notes)
 
@@ -1698,6 +2161,8 @@ class Window(QMainWindow):
         self.update_transfer_hint()
         self.go(screen)
         self.idle.clear()
+        if os.name == "nt":
+            windows.keep_awake(True)
         if sys.platform == "darwin":  # no falling asleep halfway through
             from Foundation import NSActivityUserInitiated, NSProcessInfo
             self.activity = NSProcessInfo.processInfo() \
@@ -1760,14 +2225,18 @@ class Window(QMainWindow):
         if not self.transferring:
             return
         on_drive = drive_of(Path(self.settings["dest"])) is not None
-        if self.source.is_phone and self.phone.state == iphone.LOCKED:
-            text = "Entsperr bitte dein iPhone, dann geht es weiter."
-        elif self.source.is_phone:
-            text = ("Lass iPhone und Festplatte angeschlossen, bis alles übertragen ist."
-                    if on_drive else "Lass das Kabel stecken, bis alles übertragen ist.")
+        source, until = self.source, "bis alles übertragen ist."
+        if source.is_device:
+            name = words(source.kind).the.split()[-1]
+            text = (f"Entsperr bitte {words(source.kind).your}, dann geht es weiter."
+                    if source.device.state == devices.LOCKED else
+                    f"Lass {name} und Festplatte angeschlossen, {until}" if on_drive
+                    else f"Lass das Kabel stecken, {until}")
+        elif source.kind:
+            text = (f"Lass Speicherkarte und Festplatte angeschlossen, {until}"
+                    if on_drive else f"Lass die Speicherkarte stecken, {until}")
         else:
-            text = ("Lass die Festplatte angeschlossen, bis alles übertragen ist."
-                    if on_drive else
+            text = (f"Lass die Festplatte angeschlossen, {until}" if on_drive else
                     "Das läuft von allein. Lass das Fenster einfach offen.")
         set_text(self.transfer.hint, text)
 
@@ -1778,6 +2247,8 @@ class Window(QMainWindow):
 
     def finish_transfer(self) -> None:
         self.transferring = False
+        if os.name == "nt":
+            windows.keep_awake(False)
         if self.activity is not None:
             from Foundation import NSProcessInfo
             NSProcessInfo.processInfo().endActivity_(self.activity)
@@ -1792,16 +2263,27 @@ class Window(QMainWindow):
         more = ("Weitere Fotos übertragen", self.show_start)
         place = self.place()
         say = self.message.say
+        kind, card = self.source.kind, self.source.kind and not self.source.is_device
         if result.ended in ("unplugged", "stuck"):
-            unplugged = result.ended == "unplugged"
-            say("Das iPhone ist nicht mehr verbunden" if unplugged
-                else "Das iPhone antwortet nicht mehr",
+            the = words(kind).the
+            if card:
+                title, what = "Die Speicherkarte fehlt", "Steck die Karte wieder ein"
+            elif result.ended == "unplugged":
+                title, what = (f"{capital(the)} ist nicht mehr verbunden",
+                               "Steck das Kabel wieder ein")
+            else:
+                title, what = (f"{capital(the)} antwortet nicht mehr",
+                               "Zieh das Kabel ab und "
+                               + ("schalte die Kamera aus und wieder ein. "
+                                  if kind == "camera" else f"entsperr {the}. ")
+                               + "Steck das Kabel wieder ein")
+            say(title,
                 (f"{arrived} {'ist' if is_one else 'sind'} schon sicher {place}. "
-                 if result.total else "")
-                + ("" if unplugged else "Zieh das Kabel ab und entsperr das iPhone. ")
-                + "Steck das Kabel wieder ein, dann geht es mit dem Rest weiter.",
-                image="plug_in.jpg", back=False,
-                next=("Weiter übertragen", self.show_phone), other=view if result.total
+                 if result.total else "") + what
+                + ", dann geht es mit dem Rest weiter.",
+                image=self.device_screens[kind].PICTURES[0], back=False,
+                next=("Weiter übertragen", lambda: self.show_device(kind)),
+                other=view if result.total
                 else ("Zurück zum Anfang", self.show_start))
         elif result.ended == "cancelled":
             say("Abgebrochen",
@@ -1826,20 +2308,23 @@ class Window(QMainWindow):
         elif not result.total:
             self.came_from_downloads = False    # "Zurück" leads to the start now
             say(f"Alles schon {place}", "Es waren keine neuen Fotos dabei.",
-                small=self.phone_note(self.source),
+                small=self.left_behind(self.source, finished=True),
                 **{"back": False, "other": more, **self.last_buttons([])})
         else:
             self.came_from_downloads = False
             unplug = ""
+            thing = ("Die Speicherkarte kannst du jetzt herausnehmen" if card else
+                     f"{capital(words(kind).the)} kannst du jetzt abziehen" if kind
+                     else "")
             if drive_of(Path(self.settings["dest"])) is not None:
-                unplug = ("\nDas iPhone kannst du jetzt abziehen, die Festplatte erst "
-                          "nach dem Auswerfen." if self.source.is_phone else
-                          "\nWirf die Festplatte aus, bevor du sie abziehst.")
-            elif self.source.is_phone:
-                unplug = "\nDas Kabel kannst du jetzt abziehen."
+                unplug = (f"\n{thing}, die Festplatte erst nach dem Auswerfen." if kind
+                          else "\nWirf die Festplatte aus, bevor du sie abziehst.")
+            elif kind:
+                unplug = (f"\n{thing}." if card else
+                          "\nDas Kabel kannst du jetzt abziehen.")
             say("Fertig!",
                 f"{arrived} {'ist' if is_one else 'sind'} jetzt {place}." + unplug,
-                small=self.phone_note(self.source), photos=photos,
+                small=self.left_behind(self.source, finished=True), photos=photos,
                 **{"back": False, "other": more, **self.last_buttons(result.folders)})
         self.go(self.message)
         QApplication.alert(self)
@@ -1877,7 +2362,14 @@ class Window(QMainWindow):
             self.idle.wait(10)  # clean up the photo that is half copied
         self.finish_transfer()
         self.phone.stop()
+        self.camera.stop()
         event.accept()
+
+    def come_forward(self) -> None:
+        """Somebody has started the app a second time."""
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
 
 def open_privacy_settings() -> None:
@@ -1899,7 +2391,8 @@ def self_check() -> int:
         print(f"{'ok ' if good else 'NO '} {what}: {result}", flush=True)
 
     report("FolderBuddy", f"{__version__} on {platform.system()} "
-                          f"{platform.mac_ver()[0]} {platform.machine()}")
+                          f"{platform.mac_ver()[0] or platform.version()} "
+                          f"{platform.machine()}")
     command = fb.exiftool_command()
     try:
         version = subprocess.run([*command, "-ver"], capture_output=True, text=True,
@@ -1907,25 +2400,36 @@ def self_check() -> int:
     except (TypeError, OSError, subprocess.TimeoutExpired) as e:
         version = f"missing ({e})"
     report("exiftool", version, version[:1].isdigit())
-    names = ["start_phone.jpg", "start_mac.jpg", "plug_in.jpg", "plugged_in.jpg",
-             "leaf.jpg", "movie.jpg", "AtkinsonHyperlegibleNext-Regular.ttf",
-             "AtkinsonHyperlegibleNext-Bold.ttf"]
+    names = ["leaf.jpg", "movie.jpg", "arrow.png", "check.png",
+             "AtkinsonHyperlegibleNext-Regular.ttf", "AtkinsonHyperlegibleNext-Bold.ttf",
+             *(("start_android.jpg", "start_camera.jpg", "start_pc.jpg",
+                *AndroidScreen.PICTURES, *CameraScreen.PICTURES) if devices.WINDOWS else
+               ("start_phone.jpg", "start_mac.jpg", *DeviceScreen.PICTURES))]
     missing = [n for n in names if not (fb.APP_DIR / "pictures" / n).is_file()]
     report("pictures and font", missing or "complete", not missing)
-    if iphone.available():
-        helper = subprocess.Popen(iphone.IPhone._command(), stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                  text=True)
+    if os.name == "nt":
+        photo = fb.APP_DIR / "pictures" / "leaf.jpg"
+        report("folders", f"{personal_folder('Pictures')}, {personal_folder('Downloads')}")
+        report("drives", ", ".join(
+            f"{windows.name_of(d)}{' external' if windows.is_external(d) else ''}"
+            for d in windows.drives()))
+        report("previews", (windows.thumbnail(photo, 200) or ("none",))[1:])
+    for kind in devices.FAKE_FOLDERS:
+        if not devices.available(kind):
+            report(f"access to a {kind}", "not on this system")
+            continue
+        helper = subprocess.Popen(devices.Device(kind=kind).command(),
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, text=True)
         try:
             code = helper.wait(timeout=3)  # it should wait for a phone instead
-            report("iPhone access", f"helper ends with {code} "
+            report(f"access to a {kind}", f"helper ends with {code} "
                    + (helper.stdout.read() + helper.stderr.read())[-800:], False)
         except subprocess.TimeoutExpired:
             helper.stdin.close()
             code = helper.wait(timeout=10)
-            report("iPhone access", f"helper runs, ends with {code}", code == 0)
-    else:
-        report("iPhone access", "only on a Mac")
+            report(f"access to a {kind}", f"helper runs, ends with {code}"
+                   + "".join(f"\n    {line}" for line in helper.stdout), code == 0)
     return 0 if ok else 1
 
 
@@ -1956,6 +2460,8 @@ def main() -> int:
     if "--cli" in sys.argv:
         fb.CONFIG_PATH = data_folder() / "folderbuddy-cli.ini"  # not inside the app
         return fb.main([a for a in sys.argv[1:] if a != "--cli"])
+    if os.name == "nt" and not windows.is_first():
+        return 0    # the window that is open already comes forward
     fb.DATES_WITHOUT_EXIFTOOL = True
     start_logging()
     log.info("FolderBuddy %s gestartet, exiftool: %s", __version__,
@@ -1964,6 +2470,12 @@ def main() -> int:
     window = Window()
     window.show()
     window.raise_()
+    if os.name == "nt":
+        def listen() -> None:
+            while True:
+                windows.wait_for_second_start()
+                window.background.call(window.come_forward)
+        threading.Thread(target=listen, daemon=True).start()
     return app.exec()
 
 

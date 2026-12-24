@@ -5,7 +5,7 @@ days of photography. Things laid on light-sensitive paper stay white, everything
 around them turns Prussian blue.
 
     pip install numpy pillow pycairo
-    python mac/make_pictures.py          # writes to pictures/
+    python make_pictures.py          # writes to pictures/
 
 Only needed to change the pictures; the finished files are in the repo.
 """
@@ -17,7 +17,7 @@ import cairo
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter
 
-OUT = Path(__file__).resolve().parent.parent / "pictures"
+OUT = Path(__file__).resolve().parent / "pictures"
 SCALE = 3
 
 # exposure -> colour, from white paper to fully exposed Prussian blue
@@ -119,17 +119,17 @@ def landscape(ctx, x, y, w, h, light=0.62):
     ctx.restore()
 
 
-def phone(ctx, cx, cy, height, angle):
-    """An iPhone from the front, showing its photo grid."""
-    h, w = height, height * 0.485
+def phone(ctx, cx, cy, height, angle, android=False):
+    """A phone from the front, showing its photo grid."""
+    h, w = height, height * (0.47 if android else 0.485)
     ctx.save()
     ctx.translate(cx, cy)
     ctx.rotate(math.radians(angle))
     ctx.translate(-w / 2, -h / 2)
-    rounded(ctx, 0, 0, w, h, w * 0.17)
+    rounded(ctx, 0, 0, w, h, w * (0.12 if android else 0.17))
     paint(ctx, 0.98)
     pad = w * 0.055
-    rounded(ctx, pad, pad, w - 2 * pad, h - 2 * pad, w * 0.125)
+    rounded(ctx, pad, pad, w - 2 * pad, h - 2 * pad, w * (0.08 if android else 0.125))
     paint(ctx, 0.52)
     cell = (w - 2 * pad) / 3
     tones = [.70, .34, .60, .28, .74, .42, .64, .36, .70, .30, .58, .44, .72, .38, .62]
@@ -138,7 +138,12 @@ def phone(ctx, cx, cy, height, angle):
         ctx.rectangle(pad + col * cell + .7, h * 0.17 + row * cell + .7,
                       cell - 1.4, cell - 1.4)
         paint(ctx, tone)
-    rounded(ctx, w * .35, h * .042, w * .30, h * .034, h * .017)
+    if android:
+        ctx.arc(w / 2, h * .064, w * .038, 0, 2 * math.pi)
+        paint(ctx, 0.98)
+        rounded(ctx, w * .34, h * .948, w * .32, h * .008, h * .004)
+    else:
+        rounded(ctx, w * .35, h * .042, w * .30, h * .034, h * .017)
     paint(ctx, 0.98)
     ctx.restore()
     bottom = (cx - math.sin(math.radians(angle)) * h / 2,
@@ -170,6 +175,70 @@ def cable(ctx, start, angle, points, gap=0.0, size=1.0):
     ctx.curve_to(x + dx * 46 * s, y + dy * 46 * s, x1, y1, x2, y2)
     ctx.curve_to(2 * x2 - x1, 2 * y2 - y1, x3, y3 - 30 * s, x3, y3)
     ctx.stroke()
+    ctx.restore()
+
+
+def camera(ctx, cx, cy, width, angle=0):
+    """A camera with interchangeable lenses, from the front."""
+    k = width / 160
+    ctx.save()
+    ctx.translate(cx, cy)
+    ctx.rotate(math.radians(angle))
+    ctx.scale(k, k)
+    # Shutter button, dial and the bump of the viewfinder
+    rounded(ctx, -66, -51, 19, 8, 3)
+    paint(ctx, .90)
+    rounded(ctx, 40, -50, 24, 8, 2)
+    paint(ctx, .80)
+    ctx.move_to(-27, -42)
+    ctx.curve_to(-23, -57, -19, -62, -11, -62)
+    ctx.line_to(15, -62)
+    ctx.curve_to(23, -62, 27, -57, 31, -42)
+    ctx.close_path()
+    paint(ctx, .97)
+    # Body, with the grip on the left
+    rounded(ctx, -80, -44, 160, 92, 11)
+    paint(ctx, .98)
+    rounded(ctx, -76, -36, 27, 80, 9)
+    paint(ctx, .74)
+    rounded(ctx, 58, -34, 12, 5, 2)
+    paint(ctx, .55)
+    # Lens
+    for radius, light in ((42, .60), (38.5, .97), (32, .52), (28.5, .82), (23, .30),
+                          (17, .14), (10.5, .04)):
+        ctx.arc(8, 3, radius, 0, 2 * math.pi)
+        paint(ctx, light)
+    ctx.set_line_width(3.2)
+    ctx.set_source_rgba(1, 1, 1, .62)
+    ctx.set_line_cap(cairo.LINE_CAP_ROUND)
+    ctx.arc(8, 3, 16.5, math.radians(200), math.radians(262))
+    ctx.stroke()
+    ctx.restore()
+
+
+def memory_card(ctx, cx, cy, height, angle):
+    """An SD card. Its contacts let some light through."""
+    k = height / 64
+    ctx.save()
+    ctx.translate(cx, cy)
+    ctx.rotate(math.radians(angle))
+    ctx.scale(k, k)
+    ctx.move_to(-21, -32)
+    ctx.line_to(13, -32)
+    ctx.line_to(24, -21)
+    ctx.line_to(24, 29)
+    ctx.curve_to(24, 31, 23, 32, 21, 32)
+    ctx.line_to(-21, 32)
+    ctx.curve_to(-23, 32, -24, 31, -24, 29)
+    ctx.line_to(-24, -29)
+    ctx.curve_to(-24, -31, -23, -32, -21, -32)
+    ctx.close_path()
+    paint(ctx, .97)
+    for i in range(7):
+        rounded(ctx, -19.5 + i * 4.9, -27, 3, 11, .8)
+        paint(ctx, .38)
+    rounded(ctx, -18, -8, 36, 33, 2)
+    paint(ctx, .60)
     ctx.restore()
 
 
@@ -294,11 +363,38 @@ def start_mac(ctx):
     laptop(ctx, 186, 46, 192)
 
 
-def plug_in(connected):
+def start_android(ctx):
+    fern(ctx, 36, 252, 232, -14, bend=32, opacity=.60, pairs=20)
+    fern(ctx, 226, 256, 170, 14, bend=-34, opacity=.48, pairs=16)
+    end = phone(ctx, 126, 98, 154, -9, android=True)
+    cable(ctx, end, -9, [(150, 222), (180, 200), (206, 260)])
+
+
+def start_camera(ctx):
+    umbel(ctx, 44, 252, 226, 4, opacity=.44, seed=4)
+    fern(ctx, 214, 256, 214, 15, bend=-36, opacity=.50, pairs=18)
+    camera(ctx, 120, 106, 158, -4)
+    memory_card(ctx, 142, 192, 52, 11)
+
+
+def start_pc(ctx):
+    umbel(ctx, 30, 250, 206, 5, opacity=.48, seed=9)
+    umbel(ctx, 214, 252, 188, -5, opacity=.44, seed=5)
+    laptop(ctx, 120, 62, 142)
+
+
+def camera_and_card(ctx):
+    fern(ctx, 40, 382, 306, -9, bend=30, opacity=.58, pairs=22)
+    umbel(ctx, 262, 378, 232, 3, opacity=.42, seed=3)
+    camera(ctx, 150, 128, 206, -3)
+    memory_card(ctx, 156, 276, 92, 9)
+
+
+def plug_in(connected, android=False):
     def draw(ctx):
         fern(ctx, 44, 380, 300, -10, bend=30, opacity=.58, pairs=22)
         umbel(ctx, 262, 376, 224, 3, opacity=.42, seed=3)
-        end = phone(ctx, 150, 134, 206, 0)
+        end = phone(ctx, 150, 134, 206, 0, android)
         cable(ctx, end, 0, [(150, 336), (188, 330), (232, 388)],
               gap=0 if connected else 34, size=1.15)
     return draw
@@ -364,6 +460,10 @@ def icon():
     big.paste(face, (0, 0), mask)
     big.save(OUT / "icon.png")
     big.save(OUT / "icon.icns", sizes=[(s, s) for s in (16, 32, 64, 128, 256, 512, 1024)])
+    # Windows doesn't expect a margin.
+    edge = (size - inner) // 2 - 12
+    big.crop((edge, edge, size - edge, size - edge)).resize((256, 256), Image.LANCZOS) \
+        .save(OUT / "icon.ico", sizes=[(s, s) for s in (16, 20, 24, 32, 40, 48, 64, 128, 256)])
 
 
 def main():
@@ -371,8 +471,14 @@ def main():
     for name, w, h, draw, seed in (
             ("start_phone", 368, 236, start_phone, 11),
             ("start_mac", 368, 236, start_mac, 12),
+            ("start_android", 240, 236, start_android, 11),
+            ("start_camera", 240, 236, start_camera, 16),
+            ("start_pc", 240, 236, start_pc, 12),
             ("plug_in", 300, 372, plug_in(False), 13),
             ("plugged_in", 300, 372, plug_in(True), 13),
+            ("plug_in_android", 300, 372, plug_in(False, android=True), 13),
+            ("plugged_in_android", 300, 372, plug_in(True, android=True), 13),
+            ("camera", 300, 372, camera_and_card, 17),
             ("leaf", 300, 250, leaf, 14),
             ("movie", 180, 180, movie, 15)):
         print_(w, h, draw, seed).save(OUT / f"{name}.jpg", quality=90, subsampling=0)

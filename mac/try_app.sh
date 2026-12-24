@@ -44,16 +44,16 @@ printf '%s\n' "./2025/07_Juli/IMG-20250704-WA0001.jpg" \
 diff "$work/expected" "$work/found"
 
 echo "== The window, with a simulated iPhone"
-open -n --env FOLDERBUDDY_FAKE_IPHONE="$work/in" "$app"
+open -n --env FOLDERBUDDY_FAKE_PHONE="$work/in" "$app"
 for second in $(seq 1 60); do  # the very first start takes a while
-    pgrep -f "$exe --iphone-helper" > /dev/null && break
+    pgrep -f "$exe --device-helper" > /dev/null && break
     sleep 1
 done
 echo "up after $second s"
 sleep 5
 screencapture -x "screenshots/20 Die fertige App.png" || true
 pgrep -fl "$exe" || { echo "The app isn't running."; exit 1; }
-test "$(pgrep -f "$exe --iphone-helper" | wc -l)" -eq 1
+test "$(pgrep -f "$exe --device-helper" | wc -l)" -eq 1
 pkill -TERM -f "$exe\$"
 sleep 3
 if pgrep -fl "$exe"; then echo "Something is still running."; exit 1; fi
