@@ -729,12 +729,13 @@ class WindowTests(TempDirs):
         (volumes / "Backup").mkdir(parents=True)
         return volumes / "Backup"
 
-    def choose(self, folder: Path) -> str:
-        """"Ändern" in the settings. Returns the objection, if there is any."""
+    def choose(self, folder: Path | None, change=None) -> str:
+        """"Ändern", in the settings if nothing else is said. Returns the
+        objection, if there is any."""
         with patch.object(self.app.QFileDialog, "getExistingDirectory",
-                          lambda *_: str(folder)), \
+                          lambda *_: str(folder or "")), \
                 patch.object(self.app.QMessageBox, "warning") as warning:
-            self.window_.settings_screen._choose()
+            (change or self.window_.settings_screen._choose)()
         return warning.call_args.args[2] if warning.called else ""
 
     def photos(self, folder: Path, count: int, start: int = 1) -> None:
@@ -1054,7 +1055,8 @@ class TestWindow(WindowTests):
         (self.app.data_folder() / "folderbuddy.ini").unlink()
         drive = self.pretend_drives()
         window = self.window()
-        self.assertIn("Einmal einrichten", self.where())
+        self.assertIn("Wohin sollen deine Fotos?", self.where())
+        self.assertIn("Das kannst du später alles noch ändern.", self.where())
         self.assertIn("Das ist auf diesem Mac.", self.where())
         self.assertFalse(window.settings_screen.cancel.isVisible())
         # Whoever picks the whole drive doesn't want year folders all over it.
@@ -1063,9 +1065,51 @@ class TestWindow(WindowTests):
         self.assertIn("Das ist auf der Festplatte „Backup“.", self.where())
         self.shot("16 Einmal einrichten")
         self.press_yellow("Speichern")
-        self.assertIn("gesammelt in: Backup › Fotos", self.where())
+        self.assertIn("kommen nach: Backup › Fotos", self.where())
         window.close()
         self.assertEqual(self.window().screen_name, "StartScreen")
+
+    def test_wrong_folder_can_be_put_right(self):
+        """Without knowing that a Mac hides the settings in the menu bar."""
+        wrong, right = self.home / "Pictures" / "Falsch", self.pretend_drives()
+        wrong.mkdir(parents=True)
+        self.app.save_settings({**self.app.defaults(), "dest": str(wrong),
+                                "year_suffix": "Mama"})
+        window = self.window()
+        self.assertIn("Deine Fotos kommen nach: Bilder › Falsch", self.where())
+        self.assertTrue(window.start.change.isVisible())
+        self.shot("1 Start")
+        self.assertEqual(self.choose(wrong, window.start.change.click), "")
+        for folder, objection in ((self.home, "nur für die Fotos"), (None, "")):
+            self.assertIn(objection, self.choose(folder, window.start.change.click))
+            self.assertIn("Bilder › Falsch", self.where())
+        self.assertEqual(self.choose(right, window.start.change.click), "")
+        self.assertIn("Deine Fotos kommen nach: Backup › Fotos", self.where())
+        saved = self.app.load_settings()
+        self.assertEqual((saved["dest"], saved["year_suffix"]),
+                         (str(right / "Fotos"), "Mama"))
+        links = [b for b in window.start.findChildren(self.app.QPushButton)
+                 if b.text() == "Einstellungen" and b.isVisible()]
+        links[0].click()
+        self.assertEqual(window.screen_name, "SettingsScreen")
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs a Mac")
+    def test_settings_in_the_menu_bar(self):
+        from AppKit import NSApp
+        window = self.window()
+        self.run_window(lambda: False, .5)
+        bar = NSApp.mainMenu()
+        found = {}
+        for i in range(bar.numberOfItems()):
+            menu = bar.itemAtIndex_(i).submenu()
+            for k in range(menu.numberOfItems() if menu else 0):
+                item = menu.itemAtIndex_(k)
+                if not item.isHidden() and item.title():
+                    found[str(item.title())] = (menu, k)
+        print("menu bar:", list(found), flush=True)
+        menu, k = next(found[t] for t in found if t.startswith("Einstellungen"))
+        menu.performActionForItemAtIndex_(k)
+        self.wait_for(lambda: window.screen_name == "SettingsScreen")
 
     def test_external_drive(self):
         drive = self.pretend_drives()

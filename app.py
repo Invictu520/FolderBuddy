@@ -59,7 +59,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QCheckBox,
 import main as fb
 import sources
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 log = fb.log
 
@@ -102,6 +102,12 @@ QPushButton[role="quiet"] {
     font-size: 17px; padding: 4px 6px; border: 2px solid transparent;
 }
 QPushButton[role="quiet"]:hover { text-decoration: underline; }
+QPushButton[role="link"] {
+    background: transparent; border: 2px solid transparent; border-radius: 6px;
+    padding: 0 6px 4px 6px; font-size: 16px; color: #10263B;
+    text-decoration: underline;
+}
+QPushButton[role="link"]:focus { border-color: #10263B; }
 QPushButton[role="quiet"]:focus { border-color: #10263B; }
 QLineEdit, QComboBox {
     font-size: 17px; min-height: 38px; padding: 0 10px; background: #FFFFFF;
@@ -838,22 +844,26 @@ class StartScreen(Screen):
         row.addWidget(self.mac)
         layout.addLayout(row)
         layout.addStretch(1)
+        # Right next to the folder: whoever picked the wrong one has to find the
+        # way back without knowing where a Mac hides the settings.
+        self.change = button("link", "Ändern", app.change_destination)
         bottom = QHBoxLayout()
         bottom.setContentsMargins(8, 0, 0, 0)
-        bottom.addWidget(self.where, 1)
-        if sys.platform != "darwin":
-            # On a Mac they are in the menu bar, where nobody ends up by accident.
-            bottom.addWidget(button("quiet", "Einstellungen", app.show_settings))
+        bottom.setSpacing(4)
+        bottom.addWidget(self.where)
+        bottom.addWidget(self.change)
+        bottom.addStretch(1)
+        bottom.addWidget(button("quiet", "Einstellungen", app.show_settings))
         layout.addLayout(bottom)
 
     def show_destination(self, dest: Path) -> None:
         drive = drive_of(dest)
         text = (f"Die Festplatte „{drive.name}“ ist gerade nicht angeschlossen."
                 if drive and not is_connected(drive) else
-                f"Deine Fotos werden gesammelt in: {readable(dest)}")
+                f"Deine Fotos kommen nach: {readable(dest)}")
         self.where.ensurePolished()
         text = self.where.fontMetrics().elidedText(
-            text, Qt.TextElideMode.ElideMiddle, 640)
+            text, Qt.TextElideMode.ElideMiddle, 560)
         if text != self.where.accessibleName():
             set_text(self.where, text)
 
@@ -1043,6 +1053,35 @@ class TransferScreen(Screen):
         layout.addLayout(bottom)
 
 
+def pick_destination(window: QWidget, now: Path) -> Path | None:
+    """Let somebody choose the folder for the photos. None if they don't, or if
+    it's one that would cause trouble."""
+    folder = QFileDialog.getExistingDirectory(
+        window, "Wohin mit den Fotos?",
+        str(next(p for p in (now, *now.parents) if p.is_dir())))
+    if not folder:
+        return None
+    chosen, downloads = Path(folder), Path.home() / "Downloads"
+    drive = drive_of(chosen)
+    if drive is not None and is_read_only(drive):
+        QMessageBox.warning(
+            window, "FolderBuddy",
+            f"Auf „{drive.name}“ kann der Mac nichts speichern. Meistens liegt das "
+            "am Windows-Format NTFS: Das kann ein Mac nur lesen.")
+    elif (sources.is_too_much(chosen) or chosen == downloads
+            or downloads in chosen.parents):
+        # Everything in there would count as "already on the Mac".
+        QMessageBox.warning(window, "FolderBuddy",
+                            "Nimm einen Ordner, der nur für die Fotos da ist.")
+    elif not os.access(chosen, os.W_OK):
+        QMessageBox.warning(window, "FolderBuddy",
+                            "In diesem Ordner darf FolderBuddy nichts speichern.")
+    else:
+        # Everything else on the drive is none of our business.
+        return chosen / "Fotos" if chosen == drive else chosen
+    return None
+
+
 class SettingsScreen(Screen):
     """For whoever sets up the computer. Comes up by itself the first time."""
 
@@ -1051,7 +1090,7 @@ class SettingsScreen(Screen):
     def __init__(self, app: "Window"):
         super().__init__()
         self.app = app
-        self.dest = QLineEdit(readOnly=True)    # only real folders: see _choose
+        self.dest = QLineEdit(readOnly=True)    # only through pick_destination
         self.dest.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.place = label("small")
         self.suffix = QLineEdit(maxLength=30)
@@ -1067,7 +1106,7 @@ class SettingsScreen(Screen):
         form.setHorizontalSpacing(24)
         form.setVerticalSpacing(16)
         form.setColumnStretch(1, 1)
-        form.addWidget(label("text", "Fotos sammeln in"), 0, 0)
+        form.addWidget(label("text", "Fotos kommen nach"), 0, 0)
         form.addWidget(self.dest, 0, 1)
         form.addWidget(button("other", "Ändern", self._choose), 0, 2)
         form.addWidget(self.place, 1, 1, 1, 2)
@@ -1111,14 +1150,16 @@ class SettingsScreen(Screen):
 
     def load(self) -> None:
         settings = self.app.settings
-        set_text(self.title, "Einstellungen" if is_set_up() else "Einmal einrichten")
+        set_text(self.title, "Einstellungen" if is_set_up() else
+                 "Wohin sollen deine Fotos?")
         self.cancel.setVisible(is_set_up())
         self.dest.setText(settings["dest"])
         self.suffix.setText(settings["year_suffix"])
         self.months.setCurrentIndex(max(0, self.months.findData(settings["month_style"])))
         self.move_files.setChecked(not settings["copy"])
         command = fb.exiftool_command()
-        set_text(self.about, f"FolderBuddy {__version__}"
+        set_text(self.about, "Das kannst du später alles noch ändern."
+                 if not is_set_up() else f"FolderBuddy {__version__}"
                  + ("" if command else ", ohne exiftool"))
         self._update_example()
 
@@ -1140,30 +1181,9 @@ class SettingsScreen(Screen):
         return re.sub(r'[/\\:*?"<>|]', "", self.suffix.text()).strip(" .")
 
     def _choose(self) -> None:
-        now = Path(self.dest.text())
-        folder = QFileDialog.getExistingDirectory(
-            self, "Wohin mit den Fotos?",
-            str(next(p for p in (now, *now.parents) if p.is_dir())))
-        if not folder:
-            return
-        chosen, downloads = Path(folder), Path.home() / "Downloads"
-        drive = drive_of(chosen)
-        if drive is not None and is_read_only(drive):
-            QMessageBox.warning(
-                self, "FolderBuddy",
-                f"Auf „{drive.name}“ kann der Mac nichts speichern. Meistens liegt das "
-                "am Windows-Format NTFS: Das kann ein Mac nur lesen.")
-        elif (sources.is_too_much(chosen) or chosen == downloads
-                or downloads in chosen.parents):
-            # Everything in there would count as "already on the Mac".
-            QMessageBox.warning(self, "FolderBuddy",
-                                "Nimm einen Ordner, der nur für die Fotos da ist.")
-        elif not os.access(chosen, os.W_OK):
-            QMessageBox.warning(self, "FolderBuddy",
-                                "In diesem Ordner darf FolderBuddy nichts speichern.")
-        else:
-            # Everything else on the drive is none of our business.
-            self.dest.setText(str(chosen / "Fotos" if chosen == drive else chosen))
+        chosen = pick_destination(self, Path(self.dest.text()))
+        if chosen is not None:
+            self.dest.setText(str(chosen))
 
     def _save(self) -> None:
         self.app.settings = {
@@ -1286,6 +1306,13 @@ class Window(QMainWindow):
         if not self.transferring:
             self.settings_screen.load()
             self.go(self.settings_screen)
+
+    def change_destination(self) -> None:
+        chosen = pick_destination(self, Path(self.settings["dest"]))
+        if chosen is not None:
+            self.settings["dest"] = str(chosen)
+            save_settings(self.settings)
+            self.show_start()
 
     def busy(self, title: str) -> None:
         self.message.say(title, busy=True)

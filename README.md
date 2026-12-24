@@ -25,7 +25,7 @@ For people who want their photos on the Mac or on an external drive, and nothing
 
 - **iPhone on the cable**, no detour through a folder. Only new photos are copied, nothing on the phone is ever changed.
 - **Downloads from the cloud:** finds folders, ZIP files and loose photos in *Downloads* by itself and shows what's new. Any other folder can be picked or dropped into the window.
-- **Where to:** asked once at the first start, later in the menu bar under *FolderBuddy → Einstellungen …*. Either a folder on the Mac (`Bilder/Fotos/2026/12_Dezember`) or an external drive, which can be ejected with one click afterwards. The drive needs a format that a Mac can write to (exFAT or APFS, not NTFS).
+- **Where to:** asked once at the first start, later changed with *Ändern* on the start screen. Either a folder on the Mac (`Bilder/Fotos/2026/12_Dezember`) or an external drive, which can be ejected with one click afterwards. The drive needs a format that a Mac can write to (exFAT or APFS, not NTFS).
 - **Hard to get wrong:** the second half of a double click doesn't press anything on the next screen, unfinished downloads are left alone, the photo folder is recognised after being renamed, and a missing drive is asked for before anything else happens. Whatever exists only on the iPhone is mentioned on the last screen.
 - Nothing to install: Python and exiftool are inside the app.
 
