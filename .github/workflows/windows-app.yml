@@ -54,10 +54,4 @@ jobs:
         if: always() && contains(github.event.head_commit.message, '[pictures]')
         run: |
           python -m pip install --quiet pillow
-          python -c "
-          import base64, io, pathlib
-          from PIL import Image
-          for f in sorted(pathlib.Path('screenshots').glob('*.png')):
-              i = Image.open(f).convert('RGB'); i.thumbnail((900, 900)); b = io.BytesIO(); i.save(b, 'JPEG', quality=60)
-              print('PICTURE', f.name.encode('ascii', 'replace').decode(), base64.b64encode(b.getvalue()).decode())
-          "
+          python windows/show_pictures.py screenshots

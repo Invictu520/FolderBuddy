@@ -391,11 +391,15 @@ class TestSources(TempDirs):
     def test_folders_that_are_no_photo_folders(self):
         home = self.root / "home"
         make(home / "Library" / "Caches" / "icon.png", b"icon")
+        make(home / "AppData" / "Local" / "icon.png", b"icon")
+        system = ([home / "AppData", home / "AppData" / "Local",
+                   Path(os.environ["SystemRoot"], "Web")] if os.name == "nt"
+                  else [home / "Library"])
         make(home / "Pictures" / "a.jpg", jpeg("2024:07:14 18:22:05"))
         make(home / "Pictures" / "Spiel.app" / "logo.png", b"logo")
         make(home / "Pictures" / "Mediathek.photoslibrary" / "x.jpg", b"x")
         with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}):
-            for folder in (home, home.parent, Path(home.anchor), home / "Library",
+            for folder in (home, home.parent, Path(home.anchor), *system,
                            home / "Pictures" / "Spiel.app",
                            home / "Pictures" / "Mediathek.photoslibrary"):
                 with self.assertRaises(sources.BadSource, msg=str(folder)):
@@ -441,6 +445,10 @@ class TestIPhone(TempDirs):
 
     def setUp(self):
         super().setUp()
+        for patcher in (patch.object(devices, "WINDOWS", False),
+                        patch.dict(os.environ, FOLDERBUDDY_LOOK="mac")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.camera_roll = self.root / "DCIM"
         when = datetime(2026, 12, 20, 10, 0)
         for i in range(1, 6):

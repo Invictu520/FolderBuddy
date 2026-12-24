@@ -7,7 +7,7 @@ drives are disk images there, which are external drives as far as Windows can te
 """
 
 import contextlib
-import json
+import ctypes
 import os
 import shutil
 import struct
@@ -577,48 +577,73 @@ class Drive:
 
     def __init__(self, test: unittest.TestCase, letter: str, label: str,
                  filesystem: str = "exfat", megabytes: int = 400):
-        self.image = Path(test.root, f"{label}.vhdx")
+        self.image = Path(os.path.realpath(test.root), f"{label} {time.monotonic_ns()}.vhdx")
         self.root = Path(f"{letter}:\\")
-        self._diskpart(f'create vdisk file="{self.image}" maximum={megabytes} type=expandable',
-                       "attach vdisk", "create partition primary",
+        test.addCleanup(self.pull)
+        self._diskpart(f'create vdisk file="{self.image}" maximum={megabytes} type=expandable')
+        self._diskpart(f'select vdisk file="{self.image}"', "attach vdisk")
+        self._diskpart(f'select vdisk file="{self.image}"', "create partition primary",
                        f'format fs={filesystem} label="{label}" quick',
                        f"assign letter={letter}")
-        test.addCleanup(self.pull)
+        self.serial = windows.volume(self.root).serial
 
-    def _diskpart(self, *commands: str, check: bool = True) -> None:
-        for _ in range(4):                      # now and then it's busy
-            with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
-                f.write("\n".join(commands) + "\n")
-            try:
+    def _diskpart(self, *commands: str) -> str:
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as f:
+            f.write("\n".join(commands) + "\n")
+        try:
+            for _ in range(4):                  # now and then it's busy
                 done = subprocess.run(["diskpart", "/s", f.name], capture_output=True,
                                       text=True, timeout=120)
-            finally:
-                os.unlink(f.name)
-            if not done.returncode or not check:
-                return
-            time.sleep(2)
+                if not done.returncode:
+                    return done.stdout
+                print(commands, "->", done.stdout[-300:], done.stderr, flush=True)
+                time.sleep(2)
+        finally:
+            os.unlink(f.name)
         raise AssertionError(done.stdout + done.stderr)
+
+    def _image(self, access: int, action) -> int:
+        """Windows' own functions for disk images: quicker than any program, and a
+        hand on the cable has to be quick."""
+        virtdisk = ctypes.WinDLL("virtdisk")
+        handle = ctypes.c_void_p()
+        code = virtdisk.OpenVirtualDisk(bytes(20), ctypes.c_wchar_p(str(self.image)),
+                                        access, 0, None, ctypes.byref(handle))
+        if code:
+            return code
+        try:
+            return action(virtdisk, handle)
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
 
     def pull(self) -> None:
         """Without ejecting it first."""
-        self._diskpart(f'select vdisk file="{self.image}"', "detach vdisk", check=False)
+        for _ in range(20):
+            code = self._image(0x40000, lambda dll, h: dll.DetachVirtualDisk(h, 0, 0))
+            if code in (0, 2, 1168):    # done, no such file, wasn't connected
+                return
+            time.sleep(.1)
+        print(f"can't pull {self.image}: {code}", flush=True)
 
     def plug_in(self, letter: str = "", read_only: bool = False) -> None:
-        self._diskpart(f'select vdisk file="{self.image}"',
-                       "attach vdisk" + (" readonly" if read_only else ""))
         letter = letter or self.root.drive[0]
-        for _ in range(50):
-            if self._letter() == letter:
-                break
-            if self._letter():
-                self._diskpart(f'select vdisk file="{self.image}"', "select partition 1",
-                               f"assign letter={letter}", check=False)
-            time.sleep(.2)
+        code = self._image(0x10000 if read_only else 0x20000,
+                           lambda dll, h: dll.AttachVirtualDisk(
+                               h, None, 4 | read_only, 0, None, None))
+        if code:
+            raise ctypes.WinError(code)
         self.root = Path(f"{letter}:\\")
-
-    def _letter(self) -> str:
-        return powershell(f"(Get-DiskImage -ImagePath '{self.image}' | Get-Disk | "
-                          "Get-Partition | Get-Volume).DriveLetter").strip("\0 ")
+        end = time.monotonic() + 20
+        while time.monotonic() < end:
+            now = [d for d in windows.drives() if (v := windows.volume(d)) is not None
+                   and v.serial == self.serial]
+            if now == [self.root]:
+                return
+            if now:
+                powershell(f"Get-Partition -DriveLetter {now[0].drive[0]} | "
+                           f"Set-Partition -NewDriveLetter {letter}")
+            time.sleep(.1)
+        raise AssertionError(f"{self.image} doesn't show up as {letter}")
 
 
 @unittest.skipUnless(ON_WINDOWS, "needs Windows")

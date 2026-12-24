@@ -92,7 +92,7 @@ def is_too_much(folder: Path) -> bool:
             return windows.is_built_in(folder)
         system = {os.environ.get(name) for name in (
             "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData")}
-        return (folder == home / "AppData" or home / "AppData" in folder.parents
+        return (home / "AppData" in (folder, folder.parent)
                 or any(s and Path(s) in (folder, *folder.parents) for s in system))
     return (folder == home / "Library"
             or str(folder) in ("/Applications", "/Library", "/System", "/Volumes"))
