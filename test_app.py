@@ -1098,33 +1098,48 @@ class TestWindow(WindowTests):
         """In a process of its own. macOS has just one item for the settings of
         an app, and here it may belong to the window of an earlier test."""
         code = """if True:
-            import app
-            from AppKit import NSApp
+            import app, sys
+            from AppKit import NSApp, NSEvent
             from PySide6.QtCore import QTimer
             qt = app.create_app()
             window = app.Window()
             window.show()
 
-            def click():
+            def settings():
                 bar = NSApp.mainMenu()
                 for i in range(bar.numberOfItems()):
                     menu = bar.itemAtIndex_(i).submenu()
                     for k in range(menu.numberOfItems() if menu else 0):
-                        title = str(menu.itemAtIndex_(k).title())
-                        if title.startswith("Einstellungen"):
-                            print(window.screen_name, "->", title, end=" -> ")
-                            menu.performActionForItemAtIndex_(k)
-            QTimer.singleShot(1500, click)
-            QTimer.singleShot(4000, qt.quit)
+                        if str(menu.itemAtIndex_(k).title()).startswith("Einstellungen"):
+                            return menu, k
+
+            def by_mouse():
+                menu, k = settings()
+                before = menu.itemAtIndex_(k).isEnabled()
+                menu.update()       # what macOS does when somebody opens the menu
+                item = menu.itemAtIndex_(k)
+                print("enabled", before, "then", item.isEnabled(), item.action(),
+                      file=sys.stderr)
+                menu.performActionForItemAtIndex_(k)
+
+            def by_key():
+                print("mouse:", window.screen_name)
+                window.show_start()
+                key = NSEvent.keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode_(
+                    10, (0, 0), 1 << 20, 0, 0, None, ",", ",", False, 43)
+                print("taken", NSApp.mainMenu().performKeyEquivalent_(key), file=sys.stderr)
+            QTimer.singleShot(1500, by_mouse)
+            QTimer.singleShot(3500, by_key)
+            QTimer.singleShot(5500, qt.quit)
             qt.exec()
-            print(window.screen_name)
+            print("keyboard:", window.screen_name)
             window.close()
         """
         done = subprocess.run([sys.executable, "-c", code], capture_output=True,
                               text=True, timeout=80, cwd=fb.APP_DIR)
-        print("menu bar:", done.stdout.strip(), flush=True)
-        self.assertEqual(done.stdout.split(), ["StartScreen", "->", "Einstellungen...",
-                                               "->", "SettingsScreen"], done.stderr)
+        print("menu bar:", done.stdout.split(), done.stderr.strip()[-600:], flush=True)
+        self.assertEqual(done.stdout.split(), ["mouse:", "SettingsScreen",
+                                               "keyboard:", "SettingsScreen"])
 
     def test_external_drive(self):
         drive = self.pretend_drives()
