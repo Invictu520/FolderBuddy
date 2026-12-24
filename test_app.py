@@ -825,7 +825,36 @@ class WindowTests(TempDirs):
         self.assertEqual([b.text() for b in yellow], [text])
         yellow[0].click()
 
+    def check_room(self):
+        """No text may be cut off. Every system draws letters a bit differently."""
+        from PySide6.QtGui import QFontMetrics
+        screen = self.window_.screens.currentWidget()
+        for text in screen.findChildren(self.app.QLabel):
+            if text.isVisible() and text.text():
+                needed = (text.heightForWidth(text.width()) if text.wordWrap()
+                          else text.sizeHint().height())
+                self.assertLessEqual(needed, text.height() + 1, text.text())
+                if not text.wordWrap():
+                    self.assertLessEqual(text.sizeHint().width(), text.width() + 1,
+                                         text.text())
+        for button in screen.findChildren(self.app.QAbstractButton):
+            if not button.isVisible():
+                continue
+            if not isinstance(button, self.app.PrintButton):
+                self.assertLessEqual(button.sizeHint().width(), button.width() + 1,
+                                     button.text())
+                continue
+            font = self.app.QFont(button.font())
+            for text, size, bold in ((button.title, 24, True),
+                                     (button.text_below, 17, False),
+                                     (button.note + "xx", 17, False)):
+                font.setPixelSize(size)
+                font.setBold(bold)
+                width = QFontMetrics(font).horizontalAdvance(text)
+                self.assertLess(width * 1.05, button.width() - 36, text)
+
     def shot(self, name: str):
+        self.check_room()
         folder = os.environ.get("FOLDERBUDDY_SCREENSHOTS")
         if folder:
             self.run_window(lambda: False, .4)
@@ -1213,7 +1242,8 @@ class TestWindow(WindowTests):
         window.use_paths([self.root / "in"])
         self.wait_until("2 neue Fotos")
         unplugged = drive.with_name(".unplugged")
-        with patch.object(self.app.os, "sync", lambda: drive.rename(unplugged)), \
+        with patch.object(self.app.os, "sync", lambda: drive.rename(unplugged),
+                          create=True), \
                 patch.object(fb, "_wait_until_written") as wait:
             self.press_yellow("Jetzt übertragen")
             self.wait_until("Die Festplatte „Backup“ fehlt")
@@ -1236,6 +1266,7 @@ class TestWindow(WindowTests):
             self.press_yellow("Jetzt übertragen")
             self.wait_until("Die Festplatte „Backup“ fehlt")
 
+    @unittest.skipIf(os.name == "nt", "ejected in another way there")
     def test_ejecting(self):
         drive = self.pretend_drives()
         answers = []
@@ -1324,7 +1355,7 @@ class TestWindow(WindowTests):
         for folder in (self.home, Path(self.home.anchor), self.home / "Downloads",
                        self.home / "Downloads" / "Urlaub"):
             self.assertIn("nur für die Fotos", self.choose(folder), folder)
-        with patch.object(self.app.os, "access", lambda *_: False):
+        with patch.object(self.app, "may_write", lambda _folder: False):
             self.assertIn("nichts speichern", self.choose(good))
         self.assertEqual(screen.dest.text(), str(self.dest))
         self.assertEqual(self.choose(good), "")

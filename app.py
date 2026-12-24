@@ -237,6 +237,11 @@ def save_choices(**changes) -> None:
         log.warning("Kann mir die Auswahl nicht merken: %s", e)
 
 
+def known_doubles() -> list[tuple[str, int]]:
+    """See sources.check()."""
+    return [(name, size) for name, size in load_choices().get("doubles", [])]
+
+
 def in_use_file() -> Path:
     """Holds the path of the photo folder once photos have been put there."""
     return data_folder() / "in-use.txt"
@@ -699,12 +704,14 @@ class PrintButton(QAbstractButton):
                      self.image, QRectF(self.image.rect()))
         x = sheet.x() + 20
         y = sheet.y() + height + 18
+        # In one line: Windows draws letters a little wider than a Mac.
+        room, one_line = sheet.right() - x, Qt.TextFlag.TextSingleLine
         font = QFont(self.font())
         font.setPixelSize(24)
         font.setBold(True)
         p.setFont(font)
         p.setPen(INK)
-        p.drawText(QRectF(x, y, sheet.width() - 40, 32), self.title)
+        p.drawText(QRectF(x, y, room, 32), one_line, self.title)
         font.setPixelSize(17)
         font.setBold(False)
         p.setFont(font)
@@ -718,7 +725,7 @@ class PrintButton(QAbstractButton):
             p.drawText(tag, Qt.AlignmentFlag.AlignCenter, self.note)
         else:
             p.setPen(FADED)
-            p.drawText(QRectF(x, y + 38, sheet.width() - 40, 28), self.text_below)
+            p.drawText(QRectF(x, y + 38, room, 28), one_line, self.text_below)
         if self.hasFocus():
             p.setPen(QPen(INK, 3))
             p.setBrush(Qt.BrushStyle.NoBrush)
@@ -1054,7 +1061,7 @@ class StartScreen(Screen):
             self.camera = PrintButton("start_camera.jpg", "Auf der Kamera",
                                       "Speicherkarte oder Kabel",
                                       lambda: app.show_device("camera"), width)
-            self.computer = PrintButton("start_pc.jpg", "Schon auf dem PC",
+            self.computer = PrintButton("start_pc.jpg", "Auf dem PC",
                                         "Zum Beispiel ein Download",
                                         app.show_downloads, width)
             prints = [self.phone, self.camera, self.computer]
@@ -2056,7 +2063,8 @@ class Window(QMainWindow):
             actual = source(cancelled) if callable(source) else source
             importer = self.open_importer()
             try:
-                return actual, sources.check(actual, importer, cancelled)
+                return actual, sources.check(actual, importer, cancelled,
+                                             known_doubles())
             finally:
                 importer.close()
 
@@ -2181,6 +2189,9 @@ class Window(QMainWindow):
                                               lambda: self.stop_requested)
                     if result.total:
                         set_in_use(importer.dest)
+                    if result.doubles and source.kind == "phone":
+                        save_choices(doubles=known_doubles() + [
+                            (item.name, item.size) for item in result.doubles])
                 finally:
                     importer.close()
             finally:
@@ -2320,9 +2331,13 @@ class Window(QMainWindow):
             elif kind:
                 unplug = (f"\n{thing}." if card else
                           "\nDas Kabel kannst du jetzt abziehen.")
+            notes = [self.left_behind(self.source, finished=True)]
+            if n := len(result.doubles):    # fewer than announced: why?
+                notes.insert(0, "Ein Foto war doppelt und wurde übersprungen." if n == 1
+                             else f"{number(n)} waren doppelt und wurden übersprungen.")
             say("Fertig!",
                 f"{arrived} {'ist' if is_one else 'sind'} jetzt {place}." + unplug,
-                small=self.left_behind(self.source, finished=True), photos=photos,
+                small="\n".join(filter(None, notes)), photos=photos,
                 **{"back": False, "other": more, **self.last_buttons(result.folders)})
         self.go(self.message)
         QApplication.alert(self)

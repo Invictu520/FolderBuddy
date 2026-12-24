@@ -252,7 +252,8 @@ def cards(not_this: Path | None = None) -> list[Path]:
     """Memory cards from a camera, and cameras that behave like a drive."""
     found = []
     for root in drives():
-        if root == not_this or not any(os.path.isdir(root / m) for m in CARD_MARKS):
+        if (root == not_this and _is_expected(root)     # the card may have its letter
+                or not any(os.path.isdir(root / m) for m in CARD_MARKS)):
             continue
         kind, (bus, _) = kernel32.GetDriveTypeW(str(root)), _connection(root)
         if kind == REMOVABLE or kind == FIXED and bus in (SD, MMC, IMAGE):
@@ -328,6 +329,8 @@ def _node(root: Path) -> int | None:
 def eject(root: Path) -> None:
     """"Hardware sicher entfernen": when this returns, everything is on the drive.
     Raises OSError if a program still uses it."""
+    if not is_external(root):
+        raise OSError(f"{root} ist kein externes Laufwerk")
     if Path(os.getcwd()).anchor == root.anchor:
         os.chdir(tempfile.gettempdir())
     bus, medium_comes_out = _connection(root)

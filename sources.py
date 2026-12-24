@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import islice
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
 
 import devices
 import main as fb
@@ -398,7 +398,8 @@ def _same_ends(a: Path, b: Path, length: int = 1 << 16) -> bool:
 
 
 def check(source: Source, importer: fb.Importer,
-          cancelled: Callable[[], bool] | None = None) -> Check:
+          cancelled: Callable[[], bool] | None = None,
+          doubles: Iterable[tuple[str, int]] = ()) -> Check:
     """Which photos of this source aren't in the destination yet?
 
     Name and size alone don't prove it's the same photo: cameras reuse names
@@ -409,6 +410,10 @@ def check(source: Source, importer: fb.Importer,
 
     Memory cards store dates without saying whether it was summer time. After the
     clocks have changed, Windows takes all of them to be an hour off.
+
+    `doubles` are the names and sizes of files on a phone that were brought over
+    once and turned out to be there under another name. Only their contents tell,
+    so without that note they would be announced as new forever.
     """
     def plain(name: str) -> str:
         # Some drives return "ä" as "a" plus two dots.
@@ -424,10 +429,13 @@ def check(source: Source, importer: fb.Importer,
         if original != name:
             there[original, entry.size].append(rel)
 
+    sizes = {entry.size for entry in importer.cache.entries.values()}
+    doubles = {(name, size) for name, size in doubles if size in sizes}
+
     def is_there(item: Item) -> bool:
         candidates = there.get((plain(item.name), item.size), [])
         if source.kind == "phone":
-            return bool(candidates)
+            return bool(candidates) or (item.name, item.size) in doubles
         for rel in candidates if item.mtime is not None else ():
             hours, rest = divmod(abs(importer.cache.entries[rel].mtime - item.mtime)
                                  + 3, 3600)
@@ -496,6 +504,8 @@ class Progress:
 class Result:
     photos: int = 0
     videos: int = 0
+    # What turned out to be there already, under another name.
+    doubles: list[Item] = field(default_factory=list)
     failed: list[str] = field(default_factory=list)
     folders: list[Path] = field(default_factory=list)   # month folders with news
     latest: list[Path] = field(default_factory=list)    # up to three new photos
@@ -541,6 +551,8 @@ def transfer(source: Source, items: list[Item], importer: fb.Importer,
             progress.latest = target
             if not is_video(target.name):
                 result.latest = (result.latest + [target])[-3:]
+        elif outcome == "duplicate":
+            result.doubles.append(item)
         on_progress(progress)
 
     try:

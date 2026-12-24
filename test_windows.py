@@ -9,6 +9,7 @@ drives are disk images there, which are external drives as far as Windows can te
 import contextlib
 import ctypes
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -356,8 +357,10 @@ class TestWindowsLook(WindowTests):
         self.wait_until("Gib jetzt dein Handy frei")
         self.photos(self.phone / "DCIM" / "Camera", 5)
         android(self.phone)
+        twice = self.phone / "DCIM" / "Camera" / "IMG_20261220_100000.jpg"
+        shutil.copy2(twice, twice.with_name("again.jpg"))
         (self.phone / ".locked").unlink()
-        text = self.wait_until("7 neue Fotos und 1 Video")
+        text = self.wait_until("8 neue Fotos und 1 Video")
         self.assertIn("Auf dem Handy bleibt alles, wie es ist.", text)
         self.assertEqual(self.ticked(), {"Kamera"})
         self.shot("W3 Gefunden")
@@ -365,12 +368,14 @@ class TestWindowsLook(WindowTests):
         self.press_yellow("Jetzt übertragen")
         text = self.wait_until("Fertig!")
         self.assertIn("7 Fotos und 1 Video sind jetzt auf dem PC.", text)
+        self.assertIn("Ein Foto war doppelt und wurde übersprungen.", text)
         self.assertIn("Das Kabel kannst du jetzt abziehen.", text)
         self.assertIn("Nicht dabei: Bilder, Screenshots, WhatsApp", text)
         self.shot("W4 Fertig")
         self.assertEqual(len(self.tree()), 8)
         self.assertEqual({p: p.stat().st_mtime for p in self.phone.rglob("*")}, before)
-        # One more photo is taken, without pulling the cable.
+        # The double isn't new any more. One more photo is taken, without pulling
+        # the cable.
         make(self.phone / "DCIM" / "Camera" / "new.jpg", jpeg("2026:12:24 18:00:00"))
         window.message.other.click()
         self.wait_for(lambda: window.start.phone.note == "Ist angeschlossen")
