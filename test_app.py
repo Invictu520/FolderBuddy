@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import unittest
@@ -1346,6 +1347,42 @@ class TestDriveFormats(RealDrive, TempDirs):
                                   wraps=fb.compute_hash), \
                         fb.Importer(self.dest, lazy=True) as importer:
                     self.assertEqual(sources.check(source, importer).new, [])
+
+
+    @patch.object(fb, "DATES_WITHOUT_EXIFTOOL", True)
+    def test_pulling_the_drive_never_leaves_a_broken_photo(self):
+        self.make_drive("ExFAT")
+        self.dest = self.DRIVE / "Fotos"
+        folder = self.root / "in"
+        for i in range(24):
+            make(folder / f"IMG_{i}.JPG",
+                 jpeg("2026:03:08 10:00:00", os.urandom(6_000_000 + i)))
+        source = sources.FolderSource.from_folder(folder)
+        counts = []
+
+        def transfer() -> None:
+            with fb.Importer(self.dest, lazy=True, careful=True) as importer:
+                sources.transfer(source, sources.check(source, importer).new, importer)
+
+        def arrived() -> list[Path]:
+            """Every file with its final name has to be the photo, all of it."""
+            photos = [p for p in fb.walk_files(self.dest) if p.suffix != ".partial"]
+            for path in photos:
+                self.assertEqual(path.read_bytes(), (folder / path.name).read_bytes())
+            return photos
+        for delay in (.1, .15, .2, .3, .4, .5):
+            hand = threading.Timer(delay, self.pull)
+            hand.start()
+            try:
+                transfer()
+            except (OSError, sources.DestinationGone):
+                pass
+            hand.join()
+            self.plug_in()
+            counts.append(len(arrived()))
+        print("photos after each time the drive was pulled:", counts, flush=True)
+        transfer()
+        self.assertEqual(len(arrived()), 24)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "needs a Mac")
