@@ -318,6 +318,7 @@ class TestSources(TempDirs):
             with self.assertRaises(sources.DestinationGone):
                 sources.transfer(source, source.items(), importer,
                                  lambda p: (pull(p), seen.append(p.files)))
+            importer.close()
             self.assertFalse(self.dest.exists())
             self.assertLess(max(seen), 28)
 
@@ -1115,6 +1116,21 @@ class TestWindow(WindowTests):
         self.assertEqual(wait.call_count, 2)
         unplugged.rename(drive)
         self.wait_until("Alles schon auf „Backup“")
+
+    def test_drive_pulled_just_before_the_first_photo(self):
+        drive = self.pretend_drives()
+        self.app.save_settings({**self.app.defaults(), "dest": str(drive / "Fotos")})
+        self.photos(self.root / "in", 2)
+        window = self.window()
+        window.use_paths([self.root / "in"])
+        self.wait_until("2 neue Fotos")
+
+        def disk_usage(_path):
+            drive.rename(drive.with_name(".unplugged"))
+            raise FileNotFoundError
+        with patch.object(sources.shutil, "disk_usage", disk_usage):
+            self.press_yellow("Jetzt übertragen")
+            self.wait_until("Die Festplatte „Backup“ fehlt")
 
     def test_ejecting(self):
         drive = self.pretend_drives()

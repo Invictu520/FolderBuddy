@@ -1369,6 +1369,8 @@ class Window(QMainWindow):
         again = ("Noch einmal versuchen", self.last_step)
         dest = Path(self.settings["dest"])
         drive = drive_of(dest)
+        if isinstance(error, OSError) and drive and not is_connected(drive):
+            error = sources.DestinationGone()   # whatever it was, that's the reason
         if isinstance(error, fb.Cancelled):
             self.show_start()
         elif isinstance(error, sources.NotEnoughSpace):

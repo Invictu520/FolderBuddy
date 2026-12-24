@@ -1024,6 +1024,8 @@ class Importer:
     def save(self) -> None:
         """Write the hash cache, so the next run knows today's files. Without
         it the next run takes longer, but nothing goes wrong."""
+        if not os.path.isdir(self.dest):
+            return  # writing would create the folder again, but without the photos
         if not self.dry_run and not self.no_cache:
             try:
                 self.cache.save()
